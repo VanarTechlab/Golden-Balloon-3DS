@@ -37,7 +37,14 @@ static uint32_t fallback_frame_size(uint32_t output_rate) {
  * in tests/test_audio_queue_controller.c.
  */
 #define AUDIO_GAP_EXCESS_WEIGHT 3u
+#if defined(__3DS__)
+/* 3DS: el bucle principal (que sintetiza el audio) se detiene más tiempo en
+ * las cargas que en PC. Más margen y un mínimo fijo evitan los cortes. */
+#define AUDIO_GAP_CUSHION_BLOCKS 8u
+#define MDKR_3DS_AUDIO_MIN_TARGET_FRAMES 3308u /* 150 ms a 22050 Hz */
+#else
 #define AUDIO_GAP_CUSHION_BLOCKS 2u
+#endif
 /* Shed 1/64 of the current excess per refill, so a one-off stall's gap is
  * forgotten over a few seconds while a standing beat holds its own level. */
 #define AUDIO_GAP_DECAY_SHIFT 6u
@@ -89,6 +96,11 @@ static uint32_t audio_latency_target(MdkrAudioQueueController *controller,
         if (controller->device_period > target) {
             target = controller->device_period;
         }
+#if defined(__3DS__)
+        if (target < MDKR_3DS_AUDIO_MIN_TARGET_FRAMES) {
+            target = MDKR_3DS_AUDIO_MIN_TARGET_FRAMES;
+        }
+#endif
         return target;
     }
 }

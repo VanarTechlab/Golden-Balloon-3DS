@@ -24,6 +24,9 @@
 #define MDKR_ONLINE_OS_TAG "windows"
 #elif defined(__linux__)
 #define MDKR_ONLINE_OS_TAG "linux"
+#elif defined(__3DS__)
+/* Port de 3DS: sin online, pero el archivo se compila igualmente. */
+#define MDKR_ONLINE_OS_TAG "3ds"
 #else
 #error "online OS tag unmapped for this platform: prove its gameplay \
 determinism domain and add it here (and to the pinned unit vectors) before \

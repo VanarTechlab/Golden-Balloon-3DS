@@ -25,7 +25,12 @@
 #define MAX_VOICES              22
 #define EXTRA_SAMPLES           96
 #define NUM_OUTPUT_BUFFERS      3      /* Need three of these */
+#if defined(__3DS__)
+extern unsigned g_dkr3dsOutputRate; /* platform/audi_port_dkr.c */
+#define OUTPUT_RATE             ((s32) g_dkr3dsOutputRate)
+#else
 #define OUTPUT_RATE             22050
+#endif
 #define MAX_MESGS               8
 #define QUIT_MSG                10
 

@@ -63,7 +63,20 @@ void bgload_tick(void) {
              * is exactly the body of thread30_bgload's loop. Without it,
              * bgload_active() stays TRUE forever and the tracks menu freezes its
              * gMenuDelay (never zooms into a world / starts a race). */
+#ifdef __3DS__
+            {
+                /* Medidor del port de 3DS: cuánto tarda esta carga "de fondo"
+                 * (aquí bloquea el juego entero). */
+                extern unsigned long long svcGetSystemTick(void);
+                extern void p3ds_tirones_log(const char *fmt, ...);
+                unsigned long long t0 = svcGetSystemTick();
+                load_level_for_menu(gThread30LevelIdToLoad, -1, gThread30CutsceneIdToLoad);
+                p3ds_tirones_log("carga de nivel del menu %d: %.0f ms", (int) gThread30LevelIdToLoad,
+                                 (double) (svcGetSystemTick() - t0) / 268111.856);
+            }
+#else
             load_level_for_menu(gThread30LevelIdToLoad, -1, gThread30CutsceneIdToLoad);
+#endif
             gThread30NeedToLoadLevel = FALSE;
 #else
             // Signal thread30 that the level needs to load.

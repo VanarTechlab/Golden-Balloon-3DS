@@ -395,7 +395,14 @@ void mixerInterleave(unsigned int left, unsigned int right) {
  * Uses sb_dmemin/sb_dmemout/sb_count from the preceding aSetBuffer.
  */
 
+#if defined(__3DS__)
+static void mixerADPCMdec_raw(unsigned int flags, void *state);
+#endif
+#if defined(__3DS__)
+static void mixerADPCMdec_raw(unsigned int flags, void *state) {
+#else
 void mixerADPCMdec(unsigned int flags, void *state) {
+#endif
     uint8_t *in  = BUF_U8(rspa.sb_dmemin);
     int16_t *out = BUF_S16(rspa.sb_dmemout);
     int nbytes   = ROUND_UP_32(rspa.sb_count);
@@ -455,7 +462,14 @@ void mixerADPCMdec(unsigned int flags, void *state) {
  * Uses sb_dmemin (input) and sb_dmemout (output) from aSetBuffer.
  */
 
+#if defined(__3DS__)
+static void mixerResample_raw(unsigned int flags, unsigned int pitch, void *state);
+#endif
+#if defined(__3DS__)
+static void mixerResample_raw(unsigned int flags, unsigned int pitch, void *state) {
+#else
 void mixerResample(unsigned int flags, unsigned int pitch, void *state) {
+#endif
     int16_t tmp[16];
     if (rspa.sb_dmemin >= DMEM_SIZE || rspa.sb_dmemout >= DMEM_SIZE) return;
     if (pitch == 0) return;
@@ -553,7 +567,14 @@ void mixerSetVolume(unsigned int flags, int16_t vol,
  * aSetBuffer(A_AUX).
  */
 
+#if defined(__3DS__)
+static void mixerEnvMixer_raw(unsigned int flags, void *state);
+#endif
+#if defined(__3DS__)
+static void mixerEnvMixer_raw(unsigned int flags, void *state) {
+#else
 void mixerEnvMixer(unsigned int flags, void *state) {
+#endif
     int16_t *in = BUF_S16(rspa.sb_dmemin);
     int16_t *dry[2] = {
         BUF_S16(rspa.sb_dmemout),       /* main L (from A_MAIN setbuf) */
@@ -599,6 +620,39 @@ void mixerEnvMixer(unsigned int flags, void *state) {
         volwet = savedstate->volwet;
     }
 
+#if defined(__3DS__)
+    /* Port de 3DS: camino rápido con el volumen quieto (rate 0 en los dos
+     * lados, lo normal cuando una voz no está subiendo o bajando). Da
+     * exactamente el mismo resultado que el bucle de abajo: el volumen solo
+     * puede ajustarse al objetivo en la primera muestra y luego no cambia. */
+    if (rate[0] == 0 && rate[1] == 0) {
+        int i, j;
+        int16_t g0, g1, g2, g3;
+        const int xr = rspa.env_sample_xor;
+        uint32_t hits = 0;
+        for (j = 0; j < 2; ++j) {
+            if (t[j] <= tgt[j]) t[j] = tgt[j];
+        }
+        {
+            const int16_t v0 = (int16_t)(t[0] >> 16), v1 = (int16_t)(t[1] >> 16);
+            g0 = clamp16((v0 * voldry + 0x4000) >> 15);
+            g1 = clamp16((v1 * voldry + 0x4000) >> 15);
+            g2 = clamp16((v0 * volwet + 0x4000) >> 15);
+            g3 = clamp16((v1 * volwet + 0x4000) >> 15);
+        }
+        if (nsamples > 0) {
+            for (i = 0; i < nsamples; ++i) {
+                const int k = i ^ xr;
+                const int32_t s = in[k];
+                dry[0][k] = clamp16Counted(dry[0][k] + ((s * g0) >> 15), &hits);
+                dry[1][k] = clamp16Counted(dry[1][k] + ((s * g1) >> 15), &hits);
+                wet[0][k] = clamp16Counted(wet[0][k] + ((s * g2) >> 15), &hits);
+                wet[1][k] = clamp16Counted(wet[1][k] + ((s * g3) >> 15), &hits);
+            }
+        }
+        rspa.stats.envMixerClampHits += hits;
+    } else
+#endif
     {
         int i;
         for (i = 0; i < nsamples; ++i) {
@@ -658,8 +712,17 @@ void mixerEnvMixer(unsigned int flags, void *state) {
  * Uses sb_count for byte count.
  */
 
+#if defined(__3DS__)
+static void mixerMix_raw(unsigned int flags, int16_t gain,
+              unsigned int dmemi, unsigned int dmemo);
+#endif
+#if defined(__3DS__)
+static void mixerMix_raw(unsigned int flags, int16_t gain,
+              unsigned int dmemi, unsigned int dmemo) {
+#else
 void mixerMix(unsigned int flags, int16_t gain,
               unsigned int dmemi, unsigned int dmemo) {
+#endif
     int nbytes = ROUND_UP_16(rspa.sb_count);
     int16_t *in  = BUF_S16(dmemi);
     int16_t *out = BUF_S16(dmemo);
@@ -714,7 +777,14 @@ void mixerMix(unsigned int flags, int16_t gain,
  * ADPCM table DMEM area for those coefficients on hardware.
  */
 
+#if defined(__3DS__)
+static void mixerPoleFilter_raw(unsigned int flags, int16_t gain, void *state);
+#endif
+#if defined(__3DS__)
+static void mixerPoleFilter_raw(unsigned int flags, int16_t gain, void *state) {
+#else
 void mixerPoleFilter(unsigned int flags, int16_t gain, void *state) {
+#endif
     int nbytes = ROUND_UP_16(rspa.sb_count);
     int nsamples = nbytes / (int)sizeof(int16_t);
     int16_t *in;
@@ -867,3 +937,35 @@ void mixerGetRaw16Stats(uint32_t *calls, uint64_t *bytes, int *legacy) {
     if (bytes != NULL)  *bytes = rspa.stats.raw16LoadBytes;
     if (legacy != NULL) *legacy = rspa.raw16_legacy != 0;
 }
+
+#if defined(__3DS__)
+/* Port de 3DS: tiempo de cada parte del sintetizador (medidor "audx"). */
+extern unsigned long long svcGetSystemTick(void);
+unsigned long long g_p3dsMixTicks[5];
+void mixerADPCMdec(unsigned int flags, void *state) {
+    unsigned long long t0 = svcGetSystemTick();
+    mixerADPCMdec_raw(flags, state);
+    g_p3dsMixTicks[0] += svcGetSystemTick() - t0;
+}
+void mixerResample(unsigned int flags, unsigned int pitch, void *state) {
+    unsigned long long t0 = svcGetSystemTick();
+    mixerResample_raw(flags, pitch, state);
+    g_p3dsMixTicks[1] += svcGetSystemTick() - t0;
+}
+void mixerEnvMixer(unsigned int flags, void *state) {
+    unsigned long long t0 = svcGetSystemTick();
+    mixerEnvMixer_raw(flags, state);
+    g_p3dsMixTicks[2] += svcGetSystemTick() - t0;
+}
+void mixerMix(unsigned int flags, int16_t gain,
+              unsigned int dmemi, unsigned int dmemo) {
+    unsigned long long t0 = svcGetSystemTick();
+    mixerMix_raw(flags, gain, dmemi, dmemo);
+    g_p3dsMixTicks[3] += svcGetSystemTick() - t0;
+}
+void mixerPoleFilter(unsigned int flags, int16_t gain, void *state) {
+    unsigned long long t0 = svcGetSystemTick();
+    mixerPoleFilter_raw(flags, gain, state);
+    g_p3dsMixTicks[4] += svcGetSystemTick() - t0;
+}
+#endif

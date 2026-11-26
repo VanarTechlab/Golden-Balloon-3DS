@@ -1642,8 +1642,18 @@ void void_free(void) {
 }
 
 #ifdef NATIVE_PORT
+#ifdef __3DS__
+/* 3DS: la cortina del vacío va DETRÁS del escenario (como en PC Restored).
+ * En modo Pure se dibuja delante a 250 unidades y tapa paredes y laderas
+ * (túnel de Walrus Cove, Greenwood Village). B + tocar en modo técnico. */
+int g_dkr3dsVoidBg = 2; /* 2 = apagada (elegido en pruebas); 1 detrás; 0 como antes */
+#endif
 static MdkrVoidRenderPolicy void_native_policy(void) {
     const MdkrVideoConfig *config = mdkr_video_config_current();
+#ifdef __3DS__
+    if (g_dkr3dsVoidBg == 1) return MDKR_VOID_BACKGROUND;
+    if (g_dkr3dsVoidBg == 2) return MDKR_VOID_DISABLED_CONTROL;
+#endif
     return mdkr_void_render_policy(
         config == NULL || config->mode == MDKR_VIDEO_MODE_PURE,
         getenv("MDKR_TEST_VOID_POLICY"), getenv("MDKR_TEST_VOID_TOKEN"),
@@ -4190,6 +4200,32 @@ tally:
 }
 #endif
 
+#ifdef __3DS__
+/* Distancia de dibujo del escenario en 3DS (ver g_d3DrawLevel en
+ * platform/3ds/platform_3ds.c). Mide desde la cámara al punto más cercano de
+ * la caja del segmento. */
+extern int g_d3DrawLevel;
+static s32 d3_segment_too_far(s32 segmentIndex) {
+    static const f32 kSegDist[5] = {0.0f, 8000.0f, 6500.0f, 4500.0f, 3600.0f};
+    LevelModelSegmentBoundingBox *bb;
+    f32 cx, cy, cz, px, py, pz;
+    if (g_d3DrawLevel <= 0 || g_d3DrawLevel > 4 || gSceneActiveCamera == NULL ||
+        segmentIndex < 0 || segmentIndex >= gCurrentLevelModel->numberOfSegments ||
+        gCurrentLevelModel->numberOfSegments < 2) {
+        return FALSE;
+    }
+    bb = &DKR_PTR(LevelModelSegmentBoundingBox, gCurrentLevelModel->segmentsBoundingBoxes)[segmentIndex];
+    cx = gSceneActiveCamera->trans.x_position;
+    cy = gSceneActiveCamera->trans.y_position;
+    cz = gSceneActiveCamera->trans.z_position;
+    px = cx < bb->x1 ? bb->x1 : (cx > bb->x2 ? bb->x2 : cx);
+    py = cy < bb->y1 ? bb->y1 : (cy > bb->y2 ? bb->y2 : cy);
+    pz = cz < bb->z1 ? bb->z1 : (cz > bb->z2 ? bb->z2 : cz);
+    px -= cx; py -= cy; pz -= cz;
+    return (px * px + py * py + pz * pz) > kSegDist[g_d3DrawLevel] * kSegDist[g_d3DrawLevel];
+}
+#endif
+
 void render_level_geometry_and_objects(void) {
     s32 objCount;
     s32 numberOfSegments;
@@ -4261,6 +4297,14 @@ void render_level_geometry_and_objects(void) {
 
     if (gDrawLevelSegments) {
         for (i = 0; i < numberOfSegments; i++) {
+#ifdef __3DS__
+            /* 3DS: no dibujar los trozos de escenario más lejanos (solo el
+             * dibujo; los objetos de ese trozo siguen su propia distancia). */
+            if (d3_segment_too_far(segmentIds[i])) {
+                objectsVisible[segmentIds[i] + 1] = TRUE;
+                continue;
+            }
+#endif
             render_level_segment(segmentIds[i], FALSE); // Render opaque segments
             objectsVisible[segmentIds[i] + 1] = TRUE;
         }
@@ -4436,6 +4480,11 @@ void render_level_geometry_and_objects(void) {
 
     if (gDrawLevelSegments) {
         for (i = numberOfSegments - 1; i >= 0; i--) {
+#ifdef __3DS__
+            if (d3_segment_too_far(segmentIds[i])) {
+                continue;
+            }
+#endif
             render_level_segment(segmentIds[i], TRUE); // Render transparent segments
         }
     }

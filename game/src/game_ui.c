@@ -2816,6 +2816,21 @@ void hud_main_taj(s32 countdown, Object *obj, s32 updateRate) {
  * The hub world displays the player's balloon count.
  * In two player adventure, the icon of the character of the player sitting out is displayed.
  */
+#if defined(NATIVE_PORT) && defined(__3DS__)
+/* Etiqueta 0x3D5B00nn: nn = 0 volver arriba, 3 minimapa, 5 objeto,
+ * 7 panel de la aventura. */
+#define HUD3DS_SECTION_END     0x00u
+#define HUD3DS_SECTION_MINIMAP 0x03u
+#define HUD3DS_SECTION_WEAPON  0x05u
+#define HUD3DS_SECTION_PANEL   0x07u
+#define HUD3DS_SECTION_BALLOON 0x09u /* icono de globo del panel */
+#define HUD3DS_SECTION_BALNUM  0x0Bu /* número de globos del panel */
+#define HUD3DS_SECTION_STATUS  0x0Du /* panel de estado de T.T. (New 3DS) */
+static s32 hud3ds_bottom_active(void);
+static void hud3ds_bottom_screen(u32 section);
+static void hud3ds_adventure_text(void);
+#endif
+
 void hud_main_hub(Object *obj, s32 updateRate) {
     Object_Racer *racer;
     HudElement *portrait;
@@ -2840,7 +2855,19 @@ void hud_main_hub(Object *obj, s32 updateRate) {
     if (cam_get_viewport_layout() == PLAYER_ONE) {
         racer = obj->racer;
         cam_set_sprite_anim_mode(SPRITE_ANIM_FRAME_INDEX);
+#if defined(NATIVE_PORT) && defined(__3DS__)
+        if (hud3ds_bottom_active() && !is_in_two_player_adventure()) {
+            /* Globos + progreso de la aventura en la pantalla inferior. */
+            /* El contador de globos de arriba se reemplaza por el panel. */
+            hud3ds_bottom_screen(HUD3DS_SECTION_PANEL);
+            hud3ds_adventure_text();
+            hud3ds_bottom_screen(HUD3DS_SECTION_END);
+        } else {
+            hud_balloons(racer);
+        }
+#else
         hud_balloons(racer);
+#endif
         hud_speedometre(obj, updateRate);
         if (is_in_two_player_adventure()) {
             portrait = (HudElement *) &gCurrentHud->entry[HUD_TWO_PLAYER_ADV_PORTRAIT];
@@ -4576,12 +4603,134 @@ void hud_sound_stop(u16 soundID, s32 playerIndex) {
  * Renders the icon in the bottom left of the current weapon.
  * The icon will spin and grow as it appears, then spins and shrinks as it disappears.
  */
+
+#if defined(NATIVE_PORT) && defined(__3DS__)
+/*
+ * Port de 3DS: marca el inicio/fin de los elementos del HUD que se dibujan en
+ * la pantalla inferior (minimapa y objeto). Son comandos G_NOOP con etiqueta:
+ * el intérprete del port los reconoce y cambia de pantalla; en cualquier
+ * otro sitio no hacen nada. Solo con un jugador y si el HUD inferior está
+ * activado (no en modo técnico).
+ */
+extern int g_p3dsBottomHud;
+static s32 hud3ds_bottom_active(void) {
+    return g_p3dsBottomHud && gHUDNumPlayers == ONE_PLAYER;
+}
+static void hud3ds_bottom_screen(u32 section) {
+    if (!hud3ds_bottom_active()) {
+        return;
+    }
+    gDPNoOpTag(gHudDL++, 0x3D5B0000u | section);
+}
+
+/* Escribe "<texto> n/total" en buf (sin depender de sprintf). */
+static void hud3ds_line(char *buf, const char *label, s32 n, s32 total) {
+    s32 i = 0;
+    while (*label != '\0' && i < 24) buf[i++] = *label++;
+    buf[i++] = ' ';
+    if (n >= 10) buf[i++] = (char)('0' + (n / 10) % 10);
+    buf[i++] = (char)('0' + n % 10);
+    if (total > 0) {
+        buf[i++] = '/';
+        if (total >= 10) buf[i++] = (char)('0' + (total / 10) % 10);
+        buf[i++] = (char)('0' + total % 10);
+    }
+    buf[i] = '\0';
+}
+
+/* Panel de progreso de la aventura (pantalla inferior): trofeos, llaves y
+ * piezas de los amuletos, con la fuente del juego. La posición final la
+ * ajusta el renderer (se centra en la mitad izquierda). */
+extern int g_p3dsIsNew3DS; /* platform/3ds/main_3ds.c */
+void menu3ds_render_status_panel(Gfx **dList, Mtx **mtx, Vertex **vtx);
+static void hud3ds_adventure_text(void) {
+    Settings *st;
+    if (g_p3dsIsNew3DS) {
+        /* New 3DS: el panel de estado de T.T. con los gráficos del juego.
+         * La 3DS vieja se queda con los textos (cuestan menos). */
+        hud3ds_bottom_screen(HUD3DS_SECTION_STATUS);
+        menu3ds_render_status_panel(&gHudDL, &gHudMtx, &gHudVtx);
+        return;
+    }
+    st = get_settings();
+    char line[5][32];
+    s32 trophies = 0, keys = 0, i, balloons;
+    HudElement *icon;
+
+    for (i = 0; i < 5; i++) {
+        if (((st->trophies >> (i * 2)) & 3) != 0) trophies++;
+    }
+    for (i = 1; i <= 4; i++) {
+        if (st->keys & (1 << i)) keys++;
+    }
+    balloons = *st->balloonsPtr;
+    if (balloons < 0) balloons = 0;
+
+    /* Icono de globo del juego (el número va como texto al lado). */
+    icon = &gCurrentHud->entry[HUD_BALLOON_COUNT_ICON];
+    if (st->cutsceneFlags & CUTSCENE_ADVENTURE_TWO) {
+        icon->spriteID = HUD_SPRITE_BALLOON_DIAMOND;
+    }
+    /* Cada parte va en su propia sección: el renderer coloca el icono
+     * arriba a la izquierda, el número a su lado y las líneas debajo. */
+    hud3ds_bottom_screen(HUD3DS_SECTION_BALLOON);
+    {
+        HudElement tmp = *icon;
+        tmp.pos.x = 30.0f;
+        tmp.pos.y = 52.0f;
+        tmp.pos.z = icon->pos.z;
+        enable_pal_viewport_height_adjust(TRUE);
+        hud_element_render(&gHudDL, &gHudMtx, &gHudVtx, &tmp);
+        enable_pal_viewport_height_adjust(FALSE);
+    }
+
+    hud3ds_line(line[0], "x", balloons, 0);
+    hud3ds_line(line[1], "TROPHIES", trophies, 5);
+    hud3ds_line(line[2], "KEYS", keys, 4);
+    hud3ds_line(line[3], "WIZPIG", st->wizpigAmulet, 4);
+    hud3ds_line(line[4], "T.T.", st->ttAmulet, 4);
+
+    /* SmallFont (FONT_SMALL): la fuente lisa del HUD y los tiempos, con los
+     * 94 caracteres (BigFont es decorativa y no trae números). Ya está
+     * cargada en todo el juego. El renderer escala el panel para que quepa
+     * en la mitad izquierda. Texto blanco con sombra de 1 px. */
+    set_kerning(TRUE);
+    set_text_font(FONT_SMALL);
+    set_text_background_colour(0, 0, 0, 0);
+    for (i = 0; i < 5; i++) {
+        s32 x = 24;
+        s32 y = (i == 0) ? 52 : 72 + (i - 1) * 14;
+        const char *txt = line[i];
+        if (i == 0) {
+            hud3ds_bottom_screen(HUD3DS_SECTION_BALNUM);
+            txt = line[0] + 2; /* solo el número, sin la "x" */
+        } else if (i == 1) {
+            hud3ds_bottom_screen(HUD3DS_SECTION_PANEL);
+        }
+        /* Amarillo de los menús del juego (255, 224, 96) con sombra oscura. */
+        set_text_colour(40, 20, 0, 255, 255);
+        draw_text(&gHudDL, x + 1, y + 1, (char *)txt, ALIGN_MIDDLE_LEFT);
+        set_text_colour(255, 224, 96, 255, 255);
+        draw_text(&gHudDL, x, y, (char *)txt, ALIGN_MIDDLE_LEFT);
+    }
+    set_text_colour(255, 255, 255, 0, 255);
+}
+#else
+#define HUD3DS_SECTION_END     0
+#define HUD3DS_SECTION_MINIMAP 0
+#define HUD3DS_SECTION_WEAPON  0
+#define HUD3DS_SECTION_PANEL   0
+#define hud3ds_bottom_active() 0
+#define hud3ds_bottom_screen(section) ((void)0)
+#endif
+
 void hud_weapon(Object *obj, s32 updateRate) {
     Object_Racer *racer;
     s32 temp_a0;
 
     racer = obj->racer;
     if (racer->raceFinished == FALSE) {
+        hud3ds_bottom_screen(HUD3DS_SECTION_WEAPON);
         enable_pal_viewport_height_adjust(TRUE);
         temp_a0 = (racer->balloon_type * 3) + (racer->balloon_level);
         if (gCurrentHud->entry[HUD_WEAPON_DISPLAY].weaponDisplay.prevLevel != racer->balloon_level) {
@@ -4659,6 +4808,7 @@ void hud_weapon(Object *obj, s32 updateRate) {
         }
         gDPSetPrimColor(gHudDL++, 0, 0, 255, 255, 255, 255);
         enable_pal_viewport_height_adjust(FALSE);
+        hud3ds_bottom_screen(HUD3DS_SECTION_END);
     }
 }
 
@@ -5187,6 +5337,7 @@ void hud_render_general(Gfx **dList, Mtx **mtx, Vertex **vtx, s32 updateRate) {
     if (lvlMdl == NULL) {
         return;
     }
+    hud3ds_bottom_screen(HUD3DS_SECTION_MINIMAP);
     someObjSeg = cam_get_active_camera();
     cam_set_sprite_anim_mode(SPRITE_ANIM_FRAME_INDEX);
     minimap = DKR_PTR(Sprite, lvlMdl->minimapSpriteIndex);
@@ -5278,8 +5429,12 @@ void hud_render_general(Gfx **dList, Mtx **mtx, Vertex **vtx, s32 updateRate) {
     hudElem.pos.z = 0.0f;
     hudElem.scale = 1.0f;
     opacity = mapOpacity;
-    if (mapOpacity > 160) {
+    if (mapOpacity > 160 && !hud3ds_bottom_active()) {
         mapOpacity = 160;
+    } else if (mapOpacity > 235) {
+        /* Port de 3DS: en la pantalla inferior (fondo de cielo) el mapa va
+         * más opaco para que se distinga bien. */
+        mapOpacity = 235;
     }
     if (gNumActivePlayers == 3) {
         gDPSetPrimColor(gHudDL++, 0, 0, 255, 255, 255, mapOpacity);
@@ -5457,6 +5612,7 @@ void hud_render_general(Gfx **dList, Mtx **mtx, Vertex **vtx, s32 updateRate) {
         }
     }
     gDPPipeSync(gHudDL++);
+    hud3ds_bottom_screen(HUD3DS_SECTION_END);
     cam_set_sprite_anim_mode(SPRITE_ANIM_NORMALIZED);
     sprite_opaque(TRUE);
     *dList = gHudDL;

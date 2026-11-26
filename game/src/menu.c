@@ -18329,6 +18329,18 @@ void menu_online_versus_race_setup(s32 trackId, s32 canonicalPlayers) {
      * that seats every canonical racer (v1 = 2 players => bucket 0, no AI). */
     gMultiplayerSelectedNumberOfRacers =
         canonicalPlayers > 4 ? 2 : (canonicalPlayers > 2 ? 1 : 0);
+#ifdef __3DS__
+    {
+        /* Carrera en red 3DS: como en el modo de 2 jugadores de la N64, los
+         * demás puestos hasta 6 corredores los lleva la IA (la simulan igual
+         * las dos consolas). 0 = 2, 1 = 4, 2 = 6 corredores. */
+        extern int g_p3dsNetRacerBucket;
+        if (g_p3dsNetRacerBucket > gMultiplayerSelectedNumberOfRacers &&
+            g_p3dsNetRacerBucket <= 2) {
+            gMultiplayerSelectedNumberOfRacers = g_p3dsNetRacerBucket;
+        }
+    }
+#endif
     gMultiplayerSelectedNumberOfRacersCopy = gMultiplayerSelectedNumberOfRacers;
     reset_character_id_slots();
     gTrackIdForPreview = trackId;
@@ -19341,6 +19353,49 @@ s32 tt_menu_loop(void) {
 /**
  * Render all the 2D elements for T.T's game status screen.
  */
+#if defined(NATIVE_PORT) && defined(__3DS__)
+void dialogue_tt_gamestatus(void);
+/*
+ * Port de 3DS (solo New 3DS): dibuja el panel de estado de T.T. (globos,
+ * amuletos, trofeos y llaves, con los gráficos del juego) en la lista de
+ * dibujo del HUD, para la pantalla inferior. Usa la misma función que el
+ * diálogo de T.T.; sus recursos se cargan si no lo están (el diálogo los
+ * libera al cerrarse). El renderer coloca y escala la sección.
+ */
+void menu3ds_render_status_panel(Gfx **dList, Mtx **mtx, Vertex **vtx) {
+    Gfx *savedDL = sMenuCurrDisplayList;
+    Mtx *savedMtx = sMenuCurrHudMat;
+    Vertex *savedVtx = sMenuCurrHudVerts;
+    s8 savedVisible = gGameStatusVisible;
+    static s32 sImagesReady = FALSE;
+    s32 i;
+    for (i = 0; D_800E1E2C[i] != -1; i++) {
+        if (*gAssetsMenuElementIds == NULL || !gMenuAssetActive[D_800E1E2C[i]]) {
+            sImagesReady = FALSE;
+            break;
+        }
+    }
+    if (!sImagesReady || gMenuImages == NULL) {
+        menu_assetgroup_load(D_800E1E2C);
+        menu_imagegroup_load(D_800E1E40);
+        sImagesReady = TRUE;
+    }
+    sMenuCurrDisplayList = *dList;
+    sMenuCurrHudMat = *mtx;
+    sMenuCurrHudVerts = *vtx;
+    mtx_ortho(&sMenuCurrDisplayList, &sMenuCurrHudMat);
+    gGameStatusVisible = FALSE; /* que la función no se salte esta imagen */
+    dialogue_tt_gamestatus();
+    gGameStatusVisible = savedVisible;
+    *dList = sMenuCurrDisplayList;
+    *mtx = sMenuCurrHudMat;
+    *vtx = sMenuCurrHudVerts;
+    sMenuCurrDisplayList = savedDL;
+    sMenuCurrHudMat = savedMtx;
+    sMenuCurrHudVerts = savedVtx;
+}
+#endif
+
 void dialogue_tt_gamestatus(void) {
     s32 numBalloonsTensDigit;
     s32 y;

@@ -5,6 +5,9 @@
 #ifdef NATIVE_PORT
 #include <stdio.h>
 #endif
+#ifdef __3DS__
+#include "miniz.h"
+#endif
 
 /************ .data ************/
 
@@ -125,7 +128,39 @@ u8 *gzip_inflate_sized(u8 *compressedInput, u8 *decompressedOutput, s32 compress
     gzip_bit_buffer = 0;
     /* A rejected block ends the stream: past a decode error the bit position is
      * meaningless and continuing only lets a corrupt stream keep writing. */
+#ifdef __3DS__
+    {
+        extern unsigned long long svcGetSystemTick(void);
+        extern unsigned long long g_p3dsTicksInflate;
+        unsigned long long t0 = svcGetSystemTick();
+        /* Port de 3DS: miniz (tinfl, por tablas) descomprime varias veces más
+         * rápido que el decodificador bit a bit de hasm_native. Mismo formato
+         * (DEFLATE sin cabecera tras los 5 bytes de rzip) y mismos límites.
+         * Si falla por cualquier motivo, se usa el decodificador original. */
+        size_t expected = (size_t) (gzip_inflate_output_end - decompressedOutput);
+        size_t inAvail = (gzip_inflate_input_end > compressedInput + 5)
+                             ? (size_t) (gzip_inflate_input_end - (compressedInput + 5))
+                             : 0;
+        size_t got = 0;
+        if (expected > 0 && inAvail > 0) {
+            got = tinfl_decompress_mem_to_mem(decompressedOutput, expected,
+                                              compressedInput + 5, inAvail, 0);
+        }
+        if (got == expected && expected > 0) {
+            gzip_inflate_output = decompressedOutput + got;
+            status = 0;
+        } else {
+            gzip_inflate_input = compressedInput + 5;
+            gzip_inflate_output = decompressedOutput;
+            gzip_num_bits = 0;
+            gzip_bit_buffer = 0;
+            while ((status = gzip_inflate_block()) > 0) {}
+        }
+        g_p3dsTicksInflate += svcGetSystemTick() - t0;
+    }
+#else
     while ((status = gzip_inflate_block()) > 0) {}
+#endif
     if (status < 0) {
         fprintf(stderr, "[GZIP] inflate rejected the stream at %p (status %d, %ld of %ld bytes)\n",
                 (void *) compressedInput, (int) status, (long) (gzip_inflate_output - decompressedOutput),

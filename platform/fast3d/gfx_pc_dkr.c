@@ -329,6 +329,16 @@ static bool dkr_font_sdf_requested(void) {
 /* MDKR_FONT_OUTLINE=0 is a test control, not a user-facing setting: the
  * player-facing switch is Video.HighResolutionText. This exists so a gate can
  * hold the mode fixed and vary only the glyph source. */
+/* Port de 3DS: el texto en alta resolución (SmallFont y SubtitleFont
+ * redibujadas desde su fuente vectorial, a 4x) se activa siempre, aunque el
+ * modo de vídeo sea --pure. En la pantalla inferior el texto va ampliado y
+ * la fuente original de 11 px se veía pixelada. */
+#ifdef __3DS__
+#define DKR_HIRES_TEXT_ON 1
+#else
+#define DKR_HIRES_TEXT_ON g_pcHiresText
+#endif
+
 static bool dkr_font_outline_enabled(void) {
     static int enabled = -1;
 
@@ -2486,7 +2496,7 @@ static bool dkr_upload_tile_texture(uint8_t td, bool cutout,
          * reports GFX_FONT_FACE_NONE and falls through to the SDF pass below.
          */
         bool outline_font =
-            is_font_atlas && g_pcHiresText && dkr_font_outline_enabled() &&
+            is_font_atlas && DKR_HIRES_TEXT_ON && dkr_font_outline_enabled() &&
             gfx_font_outline_available(font_entry->face);
         if (outline_font) {
             size_t output_bytes =
@@ -2602,6 +2612,9 @@ struct DkrTexCacheEntry {
     char pack_digest[33];
 };
 static struct DkrTexCacheEntry tex_cache[DKR_TEXCACHE_SIZE];
+/* Índice rápido de la caché (ver dkr_bind_tile_raw): slot + 1, 0 = vacío. */
+#define DKR_TEXCACHE_ACCEL_SIZE 4096u
+static int16_t dkr_texcache_accel[DKR_TEXCACHE_ACCEL_SIZE];
 static int tex_cache_next;
 
 static void dkr_forget_texture_binding(uint32_t texture_id) {
@@ -2672,6 +2685,9 @@ static void dkr_texture_id_acquired(uint32_t texture_id) {
  * the source on every bind and reports any hit whose content changed), so the
  * bug cannot silently come back. */
 void gfx_dkr_texcache_invalidate_range(const void *base, uint32_t size) {
+#if defined(__3DS__)
+    { extern uint32_t g_d3TexGen; g_d3TexGen++; } /* olvidar los enlaces memorizados */
+#endif
     const uint8_t *lo = (const uint8_t *)base;
     const uint8_t *hi = lo + size;
     if (!lo || size == 0) return;
@@ -2800,11 +2816,19 @@ static uint32_t dkr_src_hash(const uint8_t *addr, uint32_t size) {
     return h;
 }
 
+/* El hash de la paleta se recalcula solo cuando la paleta cambia (LOADTLUT o
+ * restauración del estado), no en cada uso de textura (port de 3DS). */
+static bool dkr_palette_hash_dirty = true;
+static uint32_t dkr_palette_hash_cached;
 static uint32_t dkr_palette_hash(uint8_t fmt) {
     if (fmt != G_IM_FMT_CI) return 0;
-    uint32_t h = 2166136261u;
-    for (int i = 0; i < 256; i++) { h = (h ^ rdp.palette[i]) * 16777619u; }
-    return h;
+    if (dkr_palette_hash_dirty) {
+        uint32_t h = 2166136261u;
+        for (int i = 0; i < 256; i++) { h = (h ^ rdp.palette[i]) * 16777619u; }
+        dkr_palette_hash_cached = h;
+        dkr_palette_hash_dirty = false;
+    }
+    return dkr_palette_hash_cached;
 }
 
 /* The same TLUT words decode to different pixels under G_TT_RGBA16 and
@@ -3243,7 +3267,7 @@ static bool dkr_texpack_reask(const struct DkrTexCacheEntry *entry,
 
 /* Bind the render tile's texture to a sampler unit; import+cache on miss.
  * Returns the uploaded dimensions (for UV normalization). */
-static bool dkr_bind_tile(int unit, uint8_t td, bool cutout, uint32_t *w, uint32_t *h) {
+static bool dkr_bind_tile_raw(int unit, uint8_t td, bool cutout, uint32_t *w, uint32_t *h) {
     if (td >= 8) return false;
     uint32_t tmem = rdp.tile[td].tmem < 512 ? rdp.tile[td].tmem : 0;
     const uint8_t *addr = rdp.loaded_texture[tmem].addr;
@@ -3265,7 +3289,7 @@ static bool dkr_bind_tile(int unit, uint8_t td, bool cutout, uint32_t *w, uint32
         dkr_is_font_text_draw() &&
         font_entry != NULL && font_entry->region_count != 0;
     bool font_outline =
-        font_atlas_draw && g_pcHiresText && dkr_font_outline_enabled() &&
+        font_atlas_draw && DKR_HIRES_TEXT_ON && dkr_font_outline_enabled() &&
         gfx_font_outline_available(font_entry->face);
     bool font_remastered =
         font_atlas_draw && !font_outline && dkr_font_sdf_requested();
@@ -3290,11 +3314,43 @@ static bool dkr_bind_tile(int unit, uint8_t td, bool cutout, uint32_t *w, uint32
     };
 
     int hit = -1;
-    for (int i = 0; i < DKR_TEXCACHE_SIZE; i++) {
-        if (tex_cache[i].valid &&
-            dkr_texcache_key_equal(&tex_cache[i].key, &key)) {
-            hit = i; break;
+    /*
+     * Índice rápido (port de 3DS): recorrer las 1024 entradas en cada uso de
+     * textura costaba ~39 us por búsqueda en la consola (medido). Se prueba
+     * primero la entrada que la última búsqueda con la misma clave encontró;
+     * siempre se verifica con dkr_texcache_key_equal, y si no coincide se hace
+     * la búsqueda completa de siempre. El resultado es idéntico.
+     */
+    uint32_t accel_h = 2166136261u;
+    {
+        const uint32_t parts[8] = {
+            (uint32_t)(uintptr_t)key.addr, key.source_line_bytes,
+            key.source_size_bytes, key.palette_hash, key.palette_fmt,
+            ((uint32_t)key.width << 16) | key.height,
+            ((uint32_t)key.fmt << 16) | ((uint32_t)key.siz << 8) | key.palette,
+            key.override_generation
+        };
+        for (int k = 0; k < 8; k++) {
+            accel_h = (accel_h ^ parts[k]) * 16777619u;
         }
+        accel_h ^= accel_h >> 15;
+        accel_h &= DKR_TEXCACHE_ACCEL_SIZE - 1u;
+    }
+    {
+        const int guess = dkr_texcache_accel[accel_h] - 1;
+        if (guess >= 0 && guess < DKR_TEXCACHE_SIZE && tex_cache[guess].valid &&
+            dkr_texcache_key_equal(&tex_cache[guess].key, &key)) {
+            hit = guess;
+        }
+    }
+    if (hit < 0) {
+        for (int i = 0; i < DKR_TEXCACHE_SIZE; i++) {
+            if (tex_cache[i].valid &&
+                dkr_texcache_key_equal(&tex_cache[i].key, &key)) {
+                hit = i; break;
+            }
+        }
+        if (hit >= 0) dkr_texcache_accel[accel_h] = (int16_t)(hit + 1);
     }
     const bool verify = dkr_texcache_verify_on();
     const uint32_t now_hash =
@@ -3374,6 +3430,10 @@ static bool dkr_bind_tile(int unit, uint8_t td, bool cutout, uint32_t *w, uint32
              * replacement republishes filtering, wrap and LOD policy. */
             dkr_forget_texture_binding(tid);
         }
+#if defined(__3DS__)
+        if (buf_vbo_num_tris > 0) gfx_flush(); /* textura nueva: cerrar el lote */
+        { extern uint32_t g_d3TexGen; g_d3TexGen++; }
+#endif
         gfx_rapi->select_texture(unit, tid);
         uint32_t uw = 0, uh = 0;
         DkrFontDerivation derived = DKR_FONT_DERIVED_NONE;
@@ -3603,6 +3663,12 @@ static bool dkr_bind_tile(int unit, uint8_t td, bool cutout, uint32_t *w, uint32
         }
         hit = slot;
     } else {
+#if defined(__3DS__)
+        if (buf_vbo_num_tris > 0 &&
+            rendering_state.bound_texture_id[unit] != tex_cache[hit].texture_id) {
+            gfx_flush(); /* cambia la textura: cerrar el lote */
+        }
+#endif
         gfx_rapi->select_texture(unit, tex_cache[hit].texture_id);
         if (verify && tex_cache[hit].src_hash != now_hash) {
             gfx_dkr_texcache_stale_hits++;
@@ -3643,6 +3709,13 @@ static bool dkr_bind_tile(int unit, uint8_t td, bool cutout, uint32_t *w, uint32
     if (eff_font_remastered || eff_font_outline) {
         linear = false;
     }
+#ifdef __3DS__
+    /* En 3DS el atlas a 4x se dibuja reducido (sin mipmaps): con filtro
+     * lineal los bordes quedan suaves en vez de dentados. */
+    if (eff_font_outline) {
+        linear = true;
+    }
+#endif
     /*
      * Screen-space 2D takes level 0 only. Mipmapping the HUD, menus and text
      * would blur them and move the pixels the oracle scores, and a rect drawn
@@ -3660,6 +3733,9 @@ static bool dkr_bind_tile(int unit, uint8_t td, bool cutout, uint32_t *w, uint32
         rendering_state.bound_texture_cms[unit] != cms ||
         rendering_state.bound_texture_cmt[unit] != cmt ||
         rendering_state.bound_texture_lod0[unit] != lod0) {
+#if defined(__3DS__)
+        if (buf_vbo_num_tris > 0) gfx_flush(); /* cambia el muestreo: cerrar el lote */
+#endif
         g_gfxSamplerLod0Only = lod0 ? 1 : 0;
         gfx_rapi->set_sampler_parameters(unit, linear, cms, cmt);
         g_gfxSamplerLod0Only = 0;
@@ -3681,8 +3757,72 @@ static bool dkr_bind_tile(int unit, uint8_t td, bool cutout, uint32_t *w, uint32
 /* Flush                                                                     */
 /* ------------------------------------------------------------------------- */
 
+#if defined(__3DS__)
+/* Medidor fino del port de 3DS (modo técnico, líneas moradas). */
+uint64_t g_d3TkSetup, g_d3TkEmit, g_d3TkFlush, g_d3TkClip;
+uint32_t g_d3PolyCalls, g_d3TriIn, g_d3TriOut, g_d3TriClip;
+int g_d3BatchLots = 1; /* juntar lotes (0 = un dibujo por lote, como antes) */
+extern uint64_t svcGetSystemTick(void);
+/*
+ * ESCRITURA DIRECTA (port de 3DS). Con g_d3Direct, cada vértice se escribe ya
+ * en el formato del renderer (gfx_citro3d.c: pos 4 + color 4 + uv0 2 + uv1 2)
+ * y el frontend le dice qué entrada del combinador cambia por vértice (la que
+ * viene de SHADE) y el valor de las fijas (prim/env...). Así el renderer no
+ * tiene que recorrer los vértices para averiguarlo ni copiarlos campo a campo.
+ * Si cambian las fijas entre lotes, se vacía antes (el lote ya no es igual).
+ */
+typedef struct {
+    int direct;     /* 1 = el lote va en formato del renderer */
+    int varyRgb;    /* entrada (j+1) cuyo rgb cambia por vértice, o 0 */
+    int varyAlpha;  /* entrada (j+1) cuyo alfa cambia por vértice, o 0 */
+    int rgbIsAlpha; /* la entrada variable rgb es SHADE_ALPHA (a, a, a) */
+    float in[8][4]; /* valores fijos por entrada; los de SHADE, del 1.er vértice */
+    int extraShade; /* el combinador usa SHADE en más de una entrada: esas
+                       entradas extra toman el color del 1.er vértice, así que
+                       este lote no se puede juntar con el siguiente */
+    /* Estado completo del lote: dos lotes solo se juntan si TODO esto es
+     * igual (antes solo se comparaba parte, y algunos cambios de estado entre
+     * lotes se perdían: alas del dragón, Wizpig 2). */
+    uint64_t combineMode;
+    uint32_t otherModeL, otherModeH, geometryMode;
+    uint32_t texId[2], texW[2], texH[2];
+    uint32_t primRGBA, envRGBA;
+    int fogOn;      /* niebla por hardware (solo New 3DS) */
+    uint32_t fogCol;
+    int fogMul, fogOff;
+} D3Lot;
+int g_d3Fog = 0; /* apagada por defecto (25/11: túnel de Star City sin niebla) */      /* niebla New 3DS: 0 no, 1 x1, 2 x1.5, 3 x2 (A + tocar); Old: 0 */
+extern void gfx_citro3d_set_fog(int on, uint32_t rgb, int16_t mul, int16_t off);
+int g_d3Direct = 1;
+int g_d3FastTri = 1;  /* camino rápido de triángulos (Y + tocar en modo técnico) */
+int g_d3FarClamp = 1; /* aplastar lo más allá del plano lejano (X + tocar) */
+static D3Lot s_d3Key;   /* descriptor del lote pendiente (sin valores de SHADE) */
+static D3Lot s_d3Draw;  /* lo que se envía (con los SHADE del primer vértice) */
+static bool s_d3ShadeFilled;
+extern void gfx_citro3d_draw_direct(const float *verts, size_t nverts,
+                                    int varyRgb, int varyAlpha,
+                                    const float in[8][4]);
+static void gfx_flush_raw(void);
 static void gfx_flush(void) {
+    uint64_t t0 = svcGetSystemTick();
+    gfx_flush_raw();
+    g_d3TkFlush += svcGetSystemTick() - t0;
+}
+static void gfx_flush_raw(void) {
+#else
+static void gfx_flush(void) {
+#endif
     if (buf_vbo_len > 0) {
+#if defined(__3DS__)
+        gfx_citro3d_set_fog(s_d3Key.fogOn, s_d3Key.fogCol,
+                            (int16_t)s_d3Key.fogMul, (int16_t)s_d3Key.fogOff);
+        if (s_d3Key.direct) {
+            gfx_citro3d_draw_direct(buf_vbo, buf_vbo_num_tris * 3u,
+                                    s_d3Draw.varyRgb, s_d3Draw.varyAlpha,
+                                    (const float (*)[4])s_d3Draw.in);
+            s_d3ShadeFilled = false;
+        } else
+#endif
         gfx_rapi->draw_triangles(buf_vbo, buf_vbo_len, buf_vbo_num_tris);
         buf_vbo_len = 0;
         buf_vbo_num_tris = 0;
@@ -3931,7 +4071,255 @@ static void dkr_update_clip_expansion(void) {
  * Every state change above the texture stage is already committed when this
  * happens, which is harmless -- the next successful setup re-derives all of it.
  */
+/* ==== Medidor de rendimiento del port de 3DS (fases del frontend) ==== */
+#if defined(__3DS__)
+extern uint64_t svcGetSystemTick(void); /* libctru */
+#define DKR3DS_TICK() ((uint64_t)svcGetSystemTick())
+#else
+#define DKR3DS_TICK() ((uint64_t)0)
+#endif
+uint64_t g_dkr3dsTicksVtx, g_dkr3dsTicksPoly, g_dkr3dsTicksBind;
+/* Lo asigna gfx_citro3d.c: 0 = pantalla superior; otro = sección de la inferior. */
+void (*g_dkr3dsScreenHook)(int bottom);
+uint32_t g_dkr3dsVtxCount, g_dkr3dsBinds;
+
+static bool dkr_bind_tile_raw(int unit, uint8_t td, bool cutout, uint32_t *w, uint32_t *h);
+static void dkr_sp_vertex_raw(const Vertex *verts, int n, bool append,
+                              const float (*position_overrides)[3],
+                              const struct RGBA *color_overrides);
+static void dkr_sp_polygon_raw(const Triangle *tris, int num_tris, bool tex_enabled,
+                               const float *uv_offset, uint16_t uv_offset_mask_u,
+                               uint16_t uv_offset_mask_v);
+
+#if defined(__3DS__)
+/*
+ * Memoria del último enlace de textura por unidad (port de 3DS). Si el tile,
+ * la textura cargada, la paleta y el modo son los mismos que la vez anterior,
+ * la textura enlazada sigue siendo la misma: no se vuelve a buscar en la caché.
+ * g_d3TexGen cambia cada vez que se rellena un hueco de la caché.
+ */
+uint32_t g_d3TexGen;
+typedef struct {
+    bool valid;
+    uint8_t td;
+    bool cutout, in_texrect, font_text;
+    uint32_t gen, palette_hash, mod_gen, tex_id, w, h;
+    uint32_t other_mode_h;
+    struct DkrTile tile;
+    uint8_t loaded[sizeof(rdp.loaded_texture[0])];
+} D3BindMemo;
+static D3BindMemo s_d3Bind[2];
+static bool dkr_bind_tile_raw_memo(int unit, uint8_t td, bool cutout, uint32_t *w, uint32_t *h) {
+    D3BindMemo k;
+    uint32_t tmem;
+    if (unit < 0 || unit > 1 || td >= 8) return dkr_bind_tile_raw(unit, td, cutout, w, h);
+    memset(&k, 0, sizeof(k));
+    tmem = rdp.tile[td].tmem < 512 ? rdp.tile[td].tmem : 0;
+    k.valid = true;
+    k.td = td;
+    k.cutout = cutout;
+    k.in_texrect = dkr_in_texrect;
+    k.font_text = dkr_is_font_text_draw();
+    k.gen = g_d3TexGen;
+    k.palette_hash = dkr_palette_hash(rdp.tile[td].fmt);
+    k.mod_gen = mdkr_mod_texture_generation();
+    k.other_mode_h = rdp.other_mode_h;
+    k.tile = rdp.tile[td];
+    memcpy(k.loaded, &rdp.loaded_texture[tmem], sizeof(k.loaded));
+    {
+        D3BindMemo *m = &s_d3Bind[unit];
+        if (m->valid && m->tex_id != 0 &&
+            m->tex_id == rendering_state.bound_texture_id[unit]) {
+            k.tex_id = m->tex_id; k.w = m->w; k.h = m->h;
+            if (memcmp(&k, m, sizeof(k)) == 0) {
+                *w = m->w; *h = m->h;
+                return true;
+            }
+        }
+    }
+    bool r = dkr_bind_tile_raw(unit, td, cutout, w, h);
+    if (r) {
+        k.gen = g_d3TexGen; /* el enlace pudo rellenar un hueco */
+        k.tex_id = rendering_state.bound_texture_id[unit];
+        k.w = *w; k.h = *h;
+        s_d3Bind[unit] = k;
+    } else {
+        s_d3Bind[unit].valid = false;
+    }
+    return r;
+}
+#define dkr_bind_tile_raw dkr_bind_tile_raw_memo
+#endif
+static bool dkr_bind_tile(int unit, uint8_t td, bool cutout, uint32_t *w, uint32_t *h) {
+    uint64_t t0 = DKR3DS_TICK();
+    bool r = dkr_bind_tile_raw(unit, td, cutout, w, h);
+    g_dkr3dsTicksBind += DKR3DS_TICK() - t0;
+    g_dkr3dsBinds++;
+    return r;
+}
+#if defined(__3DS__)
+#undef dkr_bind_tile_raw
+#endif
+static void dkr_sp_vertex(const Vertex *verts, int n, bool append,
+                          const float (*position_overrides)[3],
+                          const struct RGBA *color_overrides) {
+    uint64_t t0 = DKR3DS_TICK();
+    dkr_sp_vertex_raw(verts, n, append, position_overrides, color_overrides);
+    g_dkr3dsTicksVtx += DKR3DS_TICK() - t0;
+    g_dkr3dsVtxCount += (uint32_t)(n > 0 ? n : 0);
+}
+static void dkr_sp_polygon(const Triangle *tris, int num_tris, bool tex_enabled,
+                           const float *uv_offset, uint16_t uv_offset_mask_u,
+                           uint16_t uv_offset_mask_v) {
+    uint64_t t0 = DKR3DS_TICK();
+    dkr_sp_polygon_raw(tris, num_tris, tex_enabled, uv_offset,
+                       uv_offset_mask_u, uv_offset_mask_v);
+    g_dkr3dsTicksPoly += DKR3DS_TICK() - t0;
+}
+
+#if defined(__3DS__)
+static bool dkr_setup_draw_state_raw(bool poly_tex_enabled);
+/* Calcula el descriptor del lote (ver ESCRITURA DIRECTA) y vacía si el lote
+ * pendiente era distinto. */
+#define D3_DIV255(x) ((float)(x) * (1.0f / 255.0f))
+/* Factores de u/v por lote (lo mismo que dkr_vbo_texcoord + dkr_apply_tile_uv,
+ * pero calculado una vez por lote: luego cada vértice es u*escala + desplaz.). */
+static float s_d3Su[2], s_d3Sv[2], s_d3BiasU[2], s_d3BiasV[2];
+static void d3_uv_factors(void) {
+    for (int ti = 0; ti < 2; ti++) {
+        float fu = (rsp.tex_scale_s ? (rsp.tex_scale_s / 65536.0f) : 1.0f) / 32.0f;
+        float fv = (rsp.tex_scale_t ? (rsp.tex_scale_t / 65536.0f) : 1.0f) / 32.0f;
+        uint8_t td = (uint8_t)(cur.tile_base + ti);
+        if (td >= 8) td = 0;
+        const struct DkrTile *t = &rdp.tile[td];
+        if (t->shifts) {
+            if (t->shifts <= 10) fu /= (float)(1 << t->shifts);
+            else fu *= (float)(1 << (16 - t->shifts));
+        }
+        if (t->shiftt) {
+            if (t->shiftt <= 10) fv /= (float)(1 << t->shiftt);
+            else fv *= (float)(1 << (16 - t->shiftt));
+        }
+        if (!dkr_in_texrect && !(rdp.other_mode_h & G_TP_PERSP)) { fu *= 0.5f; fv *= 0.5f; }
+        {
+            /* Igual que el final de dkr_vbo_texcoord: se divide por el tamaño
+             * de la textura (u/v normalizadas). El desplazamiento de 0,5 va
+             * antes de dividir, así que también se divide. */
+            float b = ((rdp.other_mode_h & (3U << G_MDSFT_TEXTFILT)) != G_TF_POINT) ? 0.5f : 0.0f;
+            float tw = (float)(cur.tex_w[ti] ? cur.tex_w[ti] : 1);
+            float th = (float)(cur.tex_h[ti] ? cur.tex_h[ti] : 1);
+            s_d3Su[ti] = fu / tw;
+            s_d3Sv[ti] = fv / th;
+            s_d3BiasU[ti] = b / tw;
+            s_d3BiasV[ti] = b / th;
+        }
+    }
+}
+static void d3_lot_after_setup(void) {
+    D3Lot L;
+    d3_uv_factors();
+    memset(&L, 0, sizeof(L));
+    L.direct = g_d3Direct && !g_pcRemasterFX && !cur.feat.opt_world_pos &&
+               !cur.feat.opt_dfdx_light && cur.comb != NULL;
+    if (L.direct) {
+        bool ua = cur.feat.opt_alpha;
+        for (int j = 0; j < cur.num_inputs && j < 7; j++) {
+            for (int k = 0; k < (ua ? 2 : 1); k++) {
+                struct RGBA c;
+                uint8_t src = cur.comb->shader_input_mapping[k][j];
+                if (src == G_CCMUX_SHADE || src == G_CCMUX_SHADE_ALPHA) {
+                    if (k == 0 && L.varyRgb == 0) {
+                        L.varyRgb = j + 1;
+                        L.rgbIsAlpha = (src == G_CCMUX_SHADE_ALPHA);
+                    }
+                    if (k == 1 && L.varyAlpha == 0) L.varyAlpha = j + 1;
+                    continue; /* su valor fijo sale del primer vértice */
+                }
+                switch (src) {
+                    case G_CCMUX_PRIMITIVE:   c = rdp.prim_color; break;
+                    case G_CCMUX_ENVIRONMENT: c = rdp.env_color; break;
+                    case G_CCMUX_PRIMITIVE_ALPHA:
+                        c.r = c.g = c.b = c.a = rdp.prim_color.a; break;
+                    case G_CCMUX_ENV_ALPHA:
+                        c.r = c.g = c.b = c.a = rdp.env_color.a; break;
+                    case G_CCMUX_PRIM_LOD_FRAC:
+                        c.r = c.g = c.b = c.a = rdp.prim_lod_fraction; break;
+                    case G_CCMUX_LOD_FRACTION:
+                        c.r = c.g = c.b = c.a = 255; break;
+                    default: c.r = c.g = c.b = c.a = 0; break;
+                }
+                if (k == 0) {
+                    L.in[j + 1][0] = D3_DIV255(c.r);
+                    L.in[j + 1][1] = D3_DIV255(c.g);
+                    L.in[j + 1][2] = D3_DIV255(c.b);
+                } else {
+                    L.in[j + 1][3] = D3_DIV255(c.a);
+                }
+            }
+            if (!ua) L.in[j + 1][3] = 1.0f;
+        }
+    }
+    /* ¿Hay entradas SHADE además de las dos que viajan por vértice (la
+     * primera rgb y la primera alfa)? Entonces esas entradas usan el color del
+     * primer vértice del dibujo; si se juntan lotes, el segundo lote se
+     * pintaría con el color del primero (alas del dragón que cambian de
+     * color). Mirado en todos los caminos, directo o no. */
+    if (cur.comb != NULL) {
+        int firstRgb = 0, firstA = 0;
+        bool ua = cur.feat.opt_alpha;
+        for (int j = 0; j < cur.num_inputs && j < 7; j++) {
+            for (int k = 0; k < (ua ? 2 : 1); k++) {
+                uint8_t src = cur.comb->shader_input_mapping[k][j];
+                if (src != G_CCMUX_SHADE && src != G_CCMUX_SHADE_ALPHA) continue;
+                if (k == 0) {
+                    if (firstRgb == 0) firstRgb = j + 1;
+                    else if (firstRgb != j + 1) L.extraShade = 1;
+                } else {
+                    if (firstA == 0) firstA = j + 1;
+                    else if (firstA != j + 1) L.extraShade = 1;
+                }
+            }
+        }
+    }
+    L.combineMode = rdp.combine_mode;
+    L.otherModeL = rdp.other_mode_l;
+    L.otherModeH = rdp.other_mode_h;
+    L.geometryMode = rsp.geometry_mode;
+    L.texId[0] = rendering_state.bound_texture_id[0];
+    L.texId[1] = rendering_state.bound_texture_id[1];
+    L.texW[0] = cur.tex_w[0]; L.texW[1] = cur.tex_w[1];
+    L.texH[0] = cur.tex_h[0]; L.texH[1] = cur.tex_h[1];
+    L.primRGBA = (uint32_t)rdp.prim_color.r | ((uint32_t)rdp.prim_color.g << 8) |
+                 ((uint32_t)rdp.prim_color.b << 16) | ((uint32_t)rdp.prim_color.a << 24);
+    L.envRGBA = (uint32_t)rdp.env_color.r | ((uint32_t)rdp.env_color.g << 8) |
+                ((uint32_t)rdp.env_color.b << 16) | ((uint32_t)rdp.env_color.a << 24);
+    if (g_d3Fog && cur.use_fog && (rsp.geometry_mode & G_FOG)) {
+        L.fogOn = g_d3Fog;  /* nivel de fuerza 1..3 */
+        L.fogCol = (uint32_t)rdp.fog_color.r | ((uint32_t)rdp.fog_color.g << 8) |
+                   ((uint32_t)rdp.fog_color.b << 16);
+        L.fogMul = rsp.fog_mul;
+        L.fogOff = rsp.fog_offset;
+    }
+    if (buf_vbo_num_tris > 0 && memcmp(&L, &s_d3Key, sizeof(L)) != 0) {
+        gfx_flush();
+    }
+    if (buf_vbo_num_tris == 0) {
+        s_d3Key = L;
+        s_d3Draw = L;
+        s_d3ShadeFilled = false;
+    }
+}
 static bool dkr_setup_draw_state(bool poly_tex_enabled) {
+    uint64_t t0 = svcGetSystemTick();
+    bool r = dkr_setup_draw_state_raw(poly_tex_enabled);
+    if (r) d3_lot_after_setup();
+    g_d3TkSetup += svcGetSystemTick() - t0;
+    return r;
+}
+static bool dkr_setup_draw_state_raw(bool poly_tex_enabled) {
+#else
+static bool dkr_setup_draw_state(bool poly_tex_enabled) {
+#endif
     /*
      * A draw-space matrix is decoded before its first primitive. That gives us
      * one exact boundary at which all queued world triangles can be flushed,
@@ -4006,8 +4394,28 @@ static bool dkr_setup_draw_state(bool poly_tex_enabled) {
     cc_options |= gfx_rdp_interpolation_options(
         use_fog, dkr_rdp_gradient_legacy_enabled());
 
+#if defined(__3DS__)
+    /* Port de 3DS: lotes seguidos suelen usar el mismo combinador; si no
+     * cambió, no se busca en la lista ni se vuelven a decodificar sus
+     * características (cur.feat ya es la de este combinador). */
+    static struct ColorCombiner *s_d3LastComb;
+    static uint64_t s_d3LastCcId;
+    static uint32_t s_d3LastCcOpt;
+    struct ColorCombiner *comb;
+    if (s_d3LastComb != NULL && s_d3LastCcId == cc_id && s_d3LastCcOpt == cc_options &&
+        s_d3LastComb->cc_id == cc_id && s_d3LastComb->cc_options == cc_options) {
+        comb = s_d3LastComb;
+    } else {
+        comb = dkr_lookup_or_create_combiner(cc_id, cc_options);
+        gfx_cc_get_features(comb->shader_id0, comb->shader_id1, &cur.feat);
+        s_d3LastComb = comb;
+        s_d3LastCcId = cc_id;
+        s_d3LastCcOpt = cc_options;
+    }
+#else
     struct ColorCombiner *comb = dkr_lookup_or_create_combiner(cc_id, cc_options);
     gfx_cc_get_features(comb->shader_id0, comb->shader_id1, &cur.feat);
+#endif
     cur.comb = comb;
     cur.num_inputs = cur.feat.num_inputs;
     cur.use_fog = cur.feat.opt_fog;
@@ -4361,9 +4769,33 @@ static void dkr_vbo_texcoord(const struct LoadedVertex *vtx, int ti, float *ou, 
  */
 static int dkr_dbg_emitted, dkr_dbg_onscreen;   /* per-frame draw telemetry */
 
+#if defined(__3DS__)
+/* Multiplicar por 1/255 en vez de dividir: la división es lenta en el ARM11.
+ * La diferencia es como mucho de un bit en el último decimal del color. */
+#define DKR_DIV255(x) ((x) * (1.0f / 255.0f))
+#else
+#define DKR_DIV255(x) ((x) / 255.0f)
+#endif
+#if defined(__3DS__)
+static void dkr_emit_tri_raw(const struct LoadedVertex *v0,
+                             const struct LoadedVertex *v1,
+                             const struct LoadedVertex *v2);
 static void dkr_emit_tri(const struct LoadedVertex *v0,
                          const struct LoadedVertex *v1,
                          const struct LoadedVertex *v2) {
+    /* Sin medir el tiempo: dos llamadas al sistema por triángulo costaban
+     * varios ms por imagen. */
+    dkr_emit_tri_raw(v0, v1, v2);
+    g_d3TriOut++;
+}
+static void dkr_emit_tri_raw(const struct LoadedVertex *v0,
+                             const struct LoadedVertex *v1,
+                             const struct LoadedVertex *v2) {
+#else
+static void dkr_emit_tri(const struct LoadedVertex *v0,
+                         const struct LoadedVertex *v1,
+                         const struct LoadedVertex *v2) {
+#endif
     const struct LoadedVertex *vs[3] = { v0, v1, v2 };
     bool z01 = gfx_rapi->z_is_from_0_to_1();
     bool software_far_clamp = false;
@@ -4378,6 +4810,13 @@ static void dkr_emit_tri(const struct LoadedVertex *v0,
     software_far_clamp =
         mdkr_render_backend() == MDKR_BACKEND_WEBGPU &&
         !gfx_webgpu_unclipped_depth_supported();
+#endif
+#if defined(__3DS__)
+    /* Port de 3DS: la GPU de la 3DS recorta lo que queda más allá del plano
+     * lejano; en PC (OpenGL) la profundidad se "aprieta" (GL_DEPTH_CLAMP) y
+     * el terreno lejano se sigue viendo. Sin esto, en Walrus Cove (túnel) y
+     * otras pistas desaparecía el escenario del fondo. */
+    { extern int g_d3FarClamp; software_far_clamp = g_d3FarClamp != 0; }
 #endif
     if (buf_vbo_num_tris + 1 > DKR_MAX_BUFFERED) gfx_flush();
 
@@ -4403,6 +4842,7 @@ static void dkr_emit_tri(const struct LoadedVertex *v0,
     }
 
     dkr_dbg_emitted++;
+#if !defined(__3DS__) /* contador solo para trazas: 3 divisiones por triángulo */
     { /* count triangles that place any corner inside the NDC box */
         int on = 0;
         for (int i = 0; i < 3; i++) {
@@ -4412,13 +4852,82 @@ static void dkr_emit_tri(const struct LoadedVertex *v0,
         }
         dkr_dbg_onscreen += on;
     }
+#endif
 
+#if defined(__3DS__)
+    if (s_d3Key.direct) {
+        if (!s_d3ShadeFilled) {
+            /* Valores "fijos" de las entradas SHADE: los del primer vértice
+             * (igual que hacía el renderer al recorrer los vértices). */
+            const struct LoadedVertex *f = vs[0];
+            bool ua = cur.feat.opt_alpha;
+            for (int j = 0; j < cur.num_inputs && j < 7; j++) {
+                for (int k = 0; k < (ua ? 2 : 1); k++) {
+                    uint8_t src = cur.comb->shader_input_mapping[k][j];
+                    if (src != G_CCMUX_SHADE && src != G_CCMUX_SHADE_ALPHA) continue;
+                    if (k == 0) {
+                        if (src == G_CCMUX_SHADE) {
+                            s_d3Draw.in[j + 1][0] = DKR_DIV255(f->color.r);
+                            s_d3Draw.in[j + 1][1] = DKR_DIV255(f->color.g);
+                            s_d3Draw.in[j + 1][2] = DKR_DIV255(f->color.b);
+                        } else {
+                            s_d3Draw.in[j + 1][0] = s_d3Draw.in[j + 1][1] =
+                                s_d3Draw.in[j + 1][2] = DKR_DIV255(f->color.a);
+                        }
+                    } else {
+                        s_d3Draw.in[j + 1][3] = DKR_DIV255(f->color.a);
+                    }
+                }
+            }
+            s_d3ShadeFilled = true;
+        }
+        float *o = buf_vbo + buf_vbo_len;
+        const int vr = s_d3Key.varyRgb, va = s_d3Key.varyAlpha;
+        const bool t0u = cur.feat.used_textures[0], t1u = cur.feat.used_textures[1];
+        for (int i = 0; i < 3; i++, o += 12) {
+            const struct LoadedVertex *vt = vs[i];
+            float z = vt->z, w = vt->w;
+            if (software_far_clamp && z > w) z = w * 0.9999f;
+            if (z01) z = (z + w) / 2.0f;
+            float clip_x = rdp.view.viewport_flip_x ? -vt->x : vt->x;
+            float clip_y = vt->y;
+            if (rdp.view.clip_expanded) {
+                clip_x = clip_x * rdp.view.clip_scale_x + vt->w * rdp.view.clip_bias_x;
+                clip_y = clip_y * rdp.view.clip_scale_y + vt->w * rdp.view.clip_bias_y;
+            }
+            o[0] = clip_x; o[1] = clip_y; o[2] = z; o[3] = w;
+            if (vr) {
+                if (s_d3Key.rgbIsAlpha) {
+                    o[4] = o[5] = o[6] = DKR_DIV255(vt->color.a);
+                } else {
+                    o[4] = DKR_DIV255(vt->color.r);
+                    o[5] = DKR_DIV255(vt->color.g);
+                    o[6] = DKR_DIV255(vt->color.b);
+                }
+            } else {
+                o[4] = o[5] = o[6] = 1.0f;
+            }
+            o[7] = va ? DKR_DIV255(vt->color.a) : 1.0f;
+            if (t0u) {
+                o[8] = vt->u * s_d3Su[0] + s_d3BiasU[0];
+                o[9] = vt->v * s_d3Sv[0] + s_d3BiasV[0];
+            } else { o[8] = 0.0f; o[9] = 0.0f; }
+            if (t1u) {
+                o[10] = vt->u * s_d3Su[1] + s_d3BiasU[1];
+                o[11] = vt->v * s_d3Sv[1] + s_d3BiasV[1];
+            } else { o[10] = 0.0f; o[11] = 0.0f; }
+        }
+        buf_vbo_len += 36;
+        buf_vbo_num_tris++;
+        return;
+    }
+#endif
     bool use_alpha = cur.feat.opt_alpha;
     for (int i = 0; i < 3; i++) {
         const struct LoadedVertex *vt = vs[i];
         float z = vt->z, w = vt->w;
         if (software_far_clamp && z > w) {
-            z = w;
+            z = w * 0.9999f;
         }
         if (z01) z = (z + w) / 2.0f;
         /*
@@ -4478,10 +4987,10 @@ static void dkr_emit_tri(const struct LoadedVertex *v0,
         }
 
         if (cur.use_fog) {
-            buf_vbo[buf_vbo_len++] = rdp.fog_color.r / 255.0f;
-            buf_vbo[buf_vbo_len++] = rdp.fog_color.g / 255.0f;
-            buf_vbo[buf_vbo_len++] = rdp.fog_color.b / 255.0f;
-            buf_vbo[buf_vbo_len++] = vt->fog / 255.0f;
+            buf_vbo[buf_vbo_len++] = DKR_DIV255(rdp.fog_color.r);
+            buf_vbo[buf_vbo_len++] = DKR_DIV255(rdp.fog_color.g);
+            buf_vbo[buf_vbo_len++] = DKR_DIV255(rdp.fog_color.b);
+            buf_vbo[buf_vbo_len++] = DKR_DIV255(vt->fog);
         }
 
         for (int j = 0; j < cur.num_inputs; j++) {
@@ -4499,11 +5008,11 @@ static void dkr_emit_tri(const struct LoadedVertex *v0,
                     default:                     memset(&tmp, 0, sizeof(tmp)); c = tmp; break;
                 }
                 if (k == 0) {
-                    buf_vbo[buf_vbo_len++] = c.r / 255.0f;
-                    buf_vbo[buf_vbo_len++] = c.g / 255.0f;
-                    buf_vbo[buf_vbo_len++] = c.b / 255.0f;
+                    buf_vbo[buf_vbo_len++] = DKR_DIV255(c.r);
+                    buf_vbo[buf_vbo_len++] = DKR_DIV255(c.g);
+                    buf_vbo[buf_vbo_len++] = DKR_DIV255(c.b);
                 } else {
-                    buf_vbo[buf_vbo_len++] = c.a / 255.0f;
+                    buf_vbo[buf_vbo_len++] = DKR_DIV255(c.a);
                 }
             }
         }
@@ -4661,6 +5170,73 @@ static int dkr_clip_near(const struct LoadedVertex *in, int n,
 }
 
 /* Screen-space signed area in NDC (>0 CCW). Used for backface culling. */
+#if defined(__3DS__)
+/*
+ * Port de 3DS: recorte por los lados (banda de guarda). La GPU de la 3DS no
+ * recorta bien un triángulo con vértices muy fuera de la pantalla por los
+ * lados (x o y mucho mayores que w): lo descarta o lo dibuja mal. Pasa con
+ * paredes largas que pasan junto a la cámara (túnel de Walrus Cove, salida de
+ * Greenwood Village): desaparecía el escenario. En PC lo recorta OpenGL.
+ * Aquí se recorta contra |x| <= G*w y |y| <= G*w antes de enviarlo.
+ */
+int g_d3GuardClip = 0;     /* recorte por los lados (no hizo falta) */
+uint32_t g_d3GuardTris;    /* triángulos recortados por los lados (medidor) */
+#define D3_GUARD 2.0f
+#define D3_GUARD_MAX 12
+static float d3_guard_dist(const struct LoadedVertex *v, int plane) {
+    switch (plane) {
+        case 0:  return D3_GUARD * v->w - v->x;
+        case 1:  return D3_GUARD * v->w + v->x;
+        case 2:  return D3_GUARD * v->w - v->y;
+        default: return D3_GUARD * v->w + v->y;
+    }
+}
+static bool d3_guard_outside(const struct LoadedVertex *v) {
+    float g = D3_GUARD * v->w;
+    return v->x > g || v->x < -g || v->y > g || v->y < -g;
+}
+static void dkr_emit_tri(const struct LoadedVertex *v0,
+                         const struct LoadedVertex *v1,
+                         const struct LoadedVertex *v2);
+static void d3_emit_tri_guarded(const struct LoadedVertex *a,
+                                const struct LoadedVertex *b,
+                                const struct LoadedVertex *c) {
+    struct LoadedVertex bufA[D3_GUARD_MAX], bufB[D3_GUARD_MAX];
+    struct LoadedVertex *in = bufA, *out = bufB, *tmp;
+    int n = 3, plane, i, k;
+    if (!g_d3GuardClip ||
+        (!d3_guard_outside(a) && !d3_guard_outside(b) && !d3_guard_outside(c))) {
+        dkr_emit_tri(a, b, c);
+        return;
+    }
+    g_d3GuardTris++;
+    bufA[0] = *a; bufA[1] = *b; bufA[2] = *c;
+    for (plane = 0; plane < 4 && n >= 3; plane++) {
+        int m = 0;
+        for (i = 0; i < n; i++) {
+            const struct LoadedVertex *cur = &in[i];
+            const struct LoadedVertex *nxt = &in[(i + 1) % n];
+            float dc = d3_guard_dist(cur, plane);
+            float dn = d3_guard_dist(nxt, plane);
+            if (dc >= 0.0f && m < D3_GUARD_MAX) out[m++] = *cur;
+            if ((dc >= 0.0f) != (dn >= 0.0f) && m < D3_GUARD_MAX) {
+                float denom = dc - dn;
+                if (denom != 0.0f) {
+                    float t = dc / denom;
+                    if (t < 0.0f) t = 0.0f; else if (t > 1.0f) t = 1.0f;
+                    dkr_lerp_vertex(&out[m++], cur, nxt, t);
+                }
+            }
+        }
+        n = m;
+        tmp = in; in = out; out = tmp;
+    }
+    for (k = 1; k + 1 < n; k++) {
+        dkr_emit_tri(&in[0], &in[k], &in[k + 1]);
+    }
+}
+#endif
+
 static float dkr_ndc_cross(const struct LoadedVertex *a,
                            const struct LoadedVertex *b,
                            const struct LoadedVertex *c) {
@@ -4677,7 +5253,7 @@ static float dkr_ndc_cross(const struct LoadedVertex *a,
 /* SP: gSPVertexDKR (G_VTX)                                                   */
 /* ------------------------------------------------------------------------- */
 
-static void dkr_sp_vertex(const Vertex *verts, int n, bool append,
+static void dkr_sp_vertex_raw(const Vertex *verts, int n, bool append,
                           const float (*position_overrides)[3],
                           const struct RGBA *color_overrides) {
     int dest = append ? rsp.vtx_append_pos : 0;
@@ -4712,6 +5288,9 @@ static void dkr_sp_vertex(const Vertex *verts, int n, bool append,
         gfx_dkr_remaster_missing_normal_batches++;
     }
 
+#if defined(__3DS__)
+    const bool d3_lite_vertices = !g_pcRemasterFX && !gfx_world_fx_trace_enabled();
+#endif
     for (int i = 0; i < n; i++) {
         int di = dest + i;
         if (di < 0 || di >= DKR_MAX_VERTICES) continue;
@@ -4747,6 +5326,25 @@ static void dkr_sp_vertex(const Vertex *verts, int n, bool append,
         d->model_z = z;
         d->world_x = d->world_y = d->world_z = 0.0f;
         d->world_valid = false;
+#if defined(__3DS__)
+        if (d3_lite_vertices) {
+            /* Port de 3DS sin efectos de PC: la posición en el mundo (sombras),
+             * las normales (luz por píxel) y la niebla no se usan en el
+             * renderer; solo color y u/v. */
+            d->normal_x = d->normal_y = d->normal_z = 0.0f;
+            if (color_overrides != NULL) {
+                d->color = color_overrides[i];
+            } else {
+                d->color.r = verts[i].r;
+                d->color.g = verts[i].g;
+                d->color.b = verts[i].b;
+                d->color.a = verts[i].a;
+            }
+            d->u = 0.0f; d->v = 0.0f;
+            d->fog = 0;
+            continue;
+        }
+#endif
         if (!rsp.billboard &&
             rsp.active_slot >= 0 && rsp.active_slot < 3 &&
             rsp.shadow_matrix_valid[rsp.active_slot]) {
@@ -4834,7 +5432,7 @@ static void dkr_sp_vertex(const Vertex *verts, int n, bool append,
  * walk and at alpha zero, where the authored bytes must reach the backend
  * untouched.
  */
-static void dkr_sp_polygon(const Triangle *tris, int num_tris, bool tex_enabled,
+static void dkr_sp_polygon_raw(const Triangle *tris, int num_tris, bool tex_enabled,
                            const float *uv_offset, uint16_t uv_offset_mask_u,
                            uint16_t uv_offset_mask_v) {
     /* A texture the shader samples could not be bound: the unit still holds the
@@ -4873,6 +5471,16 @@ static void dkr_sp_polygon(const Triangle *tris, int num_tris, bool tex_enabled,
      * RENDER_NO_SHADOW batches never enter the caster feed (batch-keyed,
      * like the projected-decal seam above). */
     int caster_excluded = gfx_shadow_caster_excluded(tris);
+#if defined(__3DS__)
+    g_d3PolyCalls++;
+    g_d3TriIn += (uint32_t)num_tris;
+    /* Camino rápido de 3DS: sin efectos de PC (remaster, sombras, trazas),
+     * se descartan los triángulos de espaldas ANTES de copiar sus vértices y
+     * los que pasan se envían sin copiar (punteros a rsp.loaded). */
+    extern int g_d3FastTri;
+    const bool fast3ds = g_d3FastTri && !g_pcRemasterFX && !gfx_world_fx_trace_enabled() &&
+                         !dkr_trace_this_frame && dkr_clip_mode_get() != 2;
+#endif
 
     for (int i = 0; i < num_tris; i++) {
         const Triangle *t = &tris[i];
@@ -4882,6 +5490,48 @@ static void dkr_sp_polygon(const Triangle *tris, int num_tris, bool tex_enabled,
             continue;
         }
 
+#if defined(__3DS__)
+        if (fast3ds) {
+            struct LoadedVertex *pa = &rsp.loaded[i0];
+            struct LoadedVertex *pb = &rsp.loaded[i1];
+            struct LoadedVertex *pc = &rsp.loaded[i2];
+            if (dkr_clip_dist(pa) >= 0.0f && dkr_clip_dist(pb) >= 0.0f &&
+                dkr_clip_dist(pc) >= 0.0f) {
+                if (!(pa->w > 0.0f) || !(pb->w > 0.0f) || !(pc->w > 0.0f)) {
+                    dkr_dbg_clip_degen++;
+                    continue;
+                }
+                if (!(t->flags & BACKFACE_DRAW)) {
+                    /* Mismo signo que dkr_ndc_cross sin las 3 divisiones: con
+                     * las tres w > 0, multiplicar por aw*bw*cw no cambia el
+                     * signo. */
+                    float det = pa->x * (pb->y * pc->w - pc->y * pb->w) +
+                                pb->x * (pc->y * pa->w - pa->y * pc->w) +
+                                pc->x * (pa->y * pb->w - pb->y * pa->w);
+                    if (det < 0.0f) {
+                        culled++;
+                        continue;
+                    }
+                }
+                /* u/v son "por triángulo": se escriben justo antes de usarlos. */
+                pa->u = (float)(int16_t)t->uv0.u; pa->v = (float)(int16_t)t->uv0.v;
+                pb->u = (float)(int16_t)t->uv1.u; pb->v = (float)(int16_t)t->uv1.v;
+                pc->u = (float)(int16_t)t->uv2.u; pc->v = (float)(int16_t)t->uv2.v;
+                if (uv_offset != NULL && i < 16) {
+                    if ((uv_offset_mask_u & (1u << i)) != 0u) {
+                        pa->u += uv_offset[0]; pb->u += uv_offset[0]; pc->u += uv_offset[0];
+                    }
+                    if ((uv_offset_mask_v & (1u << i)) != 0u) {
+                        pa->v += uv_offset[1]; pb->v += uv_offset[1]; pc->v += uv_offset[1];
+                    }
+                }
+                d3_emit_tri_guarded(pa, pb, pc);
+                emitted++;
+                continue;
+            }
+            /* Cruza el plano cercano: camino normal (con copias) de abajo. */
+        }
+#endif
         struct LoadedVertex a = rsp.loaded[i0];
         struct LoadedVertex b = rsp.loaded[i1];
         struct LoadedVertex c = rsp.loaded[i2];
@@ -5025,13 +5675,49 @@ static void dkr_sp_polygon(const Triangle *tris, int num_tris, bool tex_enabled,
          * the perspective divide is always well defined. A triangle straddling
          * the plane becomes a quad; one entirely behind it disappears here (that
          * is the plane doing its job, not a cull). */
+#if defined(__3DS__)
+        /*
+         * Camino rápido (port de 3DS): si los tres vértices están delante del
+         * plano cercano, dkr_clip_near devolvería exactamente [a, b, c]; se
+         * evita copiar ~900 bytes por triángulo. Mismas comprobaciones de w,
+         * de cara oculta y mismo orden de emisión que el camino general.
+         */
+        if (dkr_clip_mode_get() != 2 &&
+            dkr_clip_dist(&a) >= 0.0f && dkr_clip_dist(&b) >= 0.0f &&
+            dkr_clip_dist(&c) >= 0.0f) {
+            if (!(a.w > 0.0f) || !(b.w > 0.0f) || !(c.w > 0.0f)) {
+                dkr_dbg_clip_degen++;
+                continue;
+            }
+            if (!(t->flags & BACKFACE_DRAW)) {
+                float area = 0.0f;
+                area += dkr_ndc_cross(&a, &b, &c);
+                if (area < 0.0f) {
+                    culled++;
+                    continue;
+                }
+            }
+            dkr_emit_tri(&a, &b, &c);
+            emitted++;
+            continue;
+        }
+#endif
         {
             struct LoadedVertex tri[3];
             struct LoadedVertex poly[DKR_CLIP_MAX_VERTS];
             int pn, k;
 
             tri[0] = a; tri[1] = b; tri[2] = c;
+#if defined(__3DS__)
+            g_d3TriClip++;
+            {
+                uint64_t tc0 = svcGetSystemTick();
+                pn = dkr_clip_near(tri, 3, poly);
+                g_d3TkClip += svcGetSystemTick() - tc0;
+            }
+#else
             pn = dkr_clip_near(tri, 3, poly);
+#endif
             if (pn < 3) {
                 dkr_dbg_clip_dropped++;
                 continue;
@@ -5093,14 +5779,29 @@ static void dkr_sp_polygon(const Triangle *tris, int num_tris, bool tex_enabled,
                 }
             }
             for (k = 1; k + 1 < pn; k++) {
+#if defined(__3DS__)
+                d3_emit_tri_guarded(&poly[0], &poly[k], &poly[k + 1]);
+#else
                 dkr_emit_tri(&poly[0], &poly[k], &poly[k + 1]);
+#endif
                 emitted++;
             }
         }
     }
     if (dkr_trace_this_frame)
         DTRACE("  polygon: emitted=%d culled=%d oob=%d of %d", emitted, culled, oob, num_tris);
+#if defined(__3DS__)
+    /* Port de 3DS: no vaciar al final de cada lote. Los triángulos de lotes
+     * seguidos con el mismo estado van juntos en un solo dibujo; cualquier
+     * cambio (shader, textura, muestreo, profundidad, mezcla, viewport,
+     * recorte, pantalla) ya vacía antes de aplicarse. Con un dibujo por lote
+     * eran ~470 dibujos por imagen, ~20 µs cada uno en el renderer. */
+    /* Lotes con SHADE en varias entradas: siempre se vacían al final
+     * (ver D3Lot.extraShade). */
+    if (!g_d3BatchLots || s_d3Key.extraShade) gfx_flush();
+#else
     gfx_flush();
+#endif
 }
 
 /* ------------------------------------------------------------------------- */
@@ -5628,6 +6329,7 @@ static void dkr_dp_load_tlut(uint8_t tile, uint32_t uls, uint32_t ult,
     }
     for (uint32_t i = 0; i < count; i++)
         rdp.palette[palofs + i] = ((uint16_t)src[i * 2] << 8) | src[i * 2 + 1];
+    dkr_palette_hash_dirty = true;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -7434,6 +8136,39 @@ static void dkr_capture_nonarena_list(const Gfx *sub, int count) {
         sub, sub, commands * sizeof(Gfx));
 }
 
+#if defined(__3DS__)
+/* Medidor del port de 3DS: lectura de la lista de dibujo (modo técnico). */
+uint64_t g_d3TkRun, g_d3TkMtx, g_d3TkLoad;
+uint32_t g_d3NMtx, g_d3NLoad;
+static void d3_load_matrix_t(int slot, const void *addr) {
+    uint64_t t0 = svcGetSystemTick();
+    dkr_load_matrix(slot, addr);
+    g_d3TkMtx += svcGetSystemTick() - t0;
+    g_d3NMtx++;
+}
+static void d3_load_block_t(uint8_t tile, uint32_t uls, uint32_t ult, uint32_t lrs, uint32_t dxt) {
+    uint64_t t0 = svcGetSystemTick();
+    dkr_dp_load_block(tile, uls, ult, lrs, dxt);
+    g_d3TkLoad += svcGetSystemTick() - t0;
+    g_d3NLoad++;
+}
+static void d3_load_tile_t(uint8_t tile, uint32_t uls, uint32_t ult, uint32_t lrs, uint32_t lrt) {
+    uint64_t t0 = svcGetSystemTick();
+    dkr_dp_load_tile(tile, uls, ult, lrs, lrt);
+    g_d3TkLoad += svcGetSystemTick() - t0;
+    g_d3NLoad++;
+}
+static void d3_load_tlut_t(uint8_t tile, uint32_t uls, uint32_t ult, uint32_t lrs, uint32_t lrt) {
+    uint64_t t0 = svcGetSystemTick();
+    dkr_dp_load_tlut(tile, uls, ult, lrs, lrt);
+    g_d3TkLoad += svcGetSystemTick() - t0;
+    g_d3NLoad++;
+}
+#define dkr_load_matrix d3_load_matrix_t
+#define dkr_dp_load_block d3_load_block_t
+#define dkr_dp_load_tile d3_load_tile_t
+#define dkr_dp_load_tlut d3_load_tlut_t
+#endif
 static void dkr_run_dl(Gfx *cmd, int depth, int limit) {
     const bool census = dkr_dl_census_enabled();
     if (cmd == NULL) {
@@ -8733,7 +9468,18 @@ static void dkr_run_dl(Gfx *cmd, int depth, int limit) {
         case G_RDPTILESYNC:
         case G_RDPPIPESYNC:
         case G_RDPLOADSYNC:
+            break;
         case G_NOOP:
+#if defined(__3DS__)
+            /* Port de 3DS: marcas de pantalla inferior (ver game_ui.c). Se
+             * envía lo pendiente a la pantalla actual antes de cambiar. */
+            if (((uint32_t)cmd->words.w1 & 0xFFFFFF00u) == 0x3D5B0000u) {
+                gfx_flush();
+                if (g_dkr3dsScreenHook != NULL) {
+                    g_dkr3dsScreenHook((int)(cmd->words.w1 & 0xFFu));
+                }
+            }
+#endif
             break;
 
         default:
@@ -9253,7 +9999,17 @@ void gfx_dkr_reset_interpreter_state(void) {
     buf_vbo_num_tris = 0;
 }
 
+#if defined(__3DS__)
+static void gfx_run_raw(Gfx *dl);
 void gfx_run(Gfx *dl) {
+    uint64_t t0 = svcGetSystemTick();
+    gfx_run_raw(dl);
+    g_d3TkRun += svcGetSystemTick() - t0;
+}
+static void gfx_run_raw(Gfx *dl) {
+#else
+void gfx_run(Gfx *dl) {
+#endif
     if (!gfx_rapi) return;
     const uint64_t texpack_walk_start = dkr_texpack_now();
     /* A replay re-walks a list this counter already advanced for. Bumping it
@@ -9488,6 +10244,7 @@ static bool gfx_dkr_replay_walk_impl(
     /* Start from bit-identical HLE state to the real walk, not from the state
      * the real walk left behind (see dkr_walk_entry_rdp). */
     memcpy(&rdp, dkr_walk_entry_rdp, sizeof(rdp));
+    dkr_palette_hash_dirty = true;
     memcpy(&rsp, dkr_walk_entry_rsp, sizeof(rsp));
     memcpy(gfx_segment_table, retained_task.segments,
            sizeof(retained_task.segments));

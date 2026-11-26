@@ -1101,12 +1101,32 @@ int mdkr_running_executable_path_utf8(char **output) {
 #else
 
 #include <sys/stat.h>
-#include <sys/file.h>
 #include <dirent.h>
 #include <fcntl.h>
+#include <unistd.h>
+#if defined(__3DS__)
+/* Port de 3DS: un solo proceso, sin posix_spawn ni flock. */
+#ifndef LOCK_SH
+#define LOCK_SH 1
+#define LOCK_EX 2
+#define LOCK_NB 4
+#define LOCK_UN 8
+#endif
+#define flock(fd, op) ((void)(fd), (void)(op), 0)
+#ifndef O_DIRECTORY
+#define O_DIRECTORY 0
+#endif
+#ifndef O_NOFOLLOW
+#define O_NOFOLLOW 0
+#endif
+#ifndef O_CLOEXEC
+#define O_CLOEXEC 0
+#endif
+#else
+#include <sys/file.h>
 #include <spawn.h>
 #include <sys/wait.h>
-#include <unistd.h>
+#endif
 #if defined(__linux__)
 #include <sys/syscall.h>
 #endif
@@ -1162,7 +1182,15 @@ int mdkr_move_utf8(const char *from, const char *to,
         return -1;
 #endif
     }
+#if defined(__3DS__)
+    /* En la SD de la 3DS, rename() falla si el destino ya existe: se borra
+     * el destino y se reintenta (no es atómico, pero sí funciona). */
+    if (rename(from, to) == 0) return 0;
+    (void)remove(to);
     return rename(from, to);
+#else
+    return rename(from, to);
+#endif
 }
 int mdkr_path_query_utf8(const char *path, int *exists,
                          int *is_regular, int *is_directory) {
@@ -1298,7 +1326,7 @@ int mdkr_exec_replace_utf8(const char *path, const char *const *arguments) {
 }
 int mdkr_spawn_wait_utf8(const char *path, const char *const *arguments,
                          int *exit_code) {
-#ifdef __EMSCRIPTEN__
+#if defined(__EMSCRIPTEN__) || defined(__3DS__)
     (void)path;
     (void)arguments;
     if (exit_code != NULL) *exit_code = -1;
@@ -1334,14 +1362,14 @@ int mdkr_spawn_wait_utf8(const char *path, const char *const *arguments,
 }
 int mdkr_file_sync(FILE *file) {
     if (file == NULL || fflush(file) != 0) return -1;
-#ifdef __EMSCRIPTEN__
+#if defined(__EMSCRIPTEN__) || defined(__3DS__)
     return 0;
 #else
     return fsync(fileno(file)) == 0 ? 0 : -1;
 #endif
 }
 int mdkr_parent_directory_sync_utf8(const char *path) {
-#ifdef __EMSCRIPTEN__
+#if defined(__EMSCRIPTEN__) || defined(__3DS__)
     /* IDBFS durability is committed by the shell's asynchronous syncfs owner. */
     (void)path;
     return 0;

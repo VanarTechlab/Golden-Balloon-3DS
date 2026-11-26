@@ -551,9 +551,16 @@ void mdkr_online_screen_menu_music(void) {
  * guards against restarting it every entry). The race level loader replaces the
  * sequence on the RACE hand-off. */
 void mdkr_online_screen_music(u8 sequence) {
+#ifdef __3DS__
+    /* 3DS: sin música en las pantallas online (petición del usuario). La
+     * carga de la pista pone su propia música al empezar la carrera. */
+    (void)sequence;
+    music_stop();
+#else
     if (music_current_sequence() != sequence) {
         music_play(sequence);
     }
+#endif
 }
 
 /* ======================================================================== *

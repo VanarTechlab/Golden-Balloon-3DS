@@ -1,3 +1,4 @@
+#include <stdint.h>
 /*
  * Clean-room native audio engine: the synthesis driver.
  *
@@ -503,7 +504,27 @@ void alSynNew(ALSynth *synth, ALSynConfig *config)
     }
 }
 
+static Acmd *alAudioFrame_raw(Acmd *cmd_list, s32 *cmd_len, s16 *out_buf, s32 out_len);
+
+#if defined(__3DS__)
+/* Medidor del port de 3DS: tiempo total sintetizando audio. */
+extern uint64_t svcGetSystemTick(void);
+uint64_t g_dkr3dsTicksAudio;
+#endif
+
 Acmd *alAudioFrame(Acmd *cmd_list, s32 *cmd_len, s16 *out_buf, s32 out_len)
+{
+#if defined(__3DS__)
+    uint64_t t0 = svcGetSystemTick();
+    Acmd *r = alAudioFrame_raw(cmd_list, cmd_len, out_buf, out_len);
+    g_dkr3dsTicksAudio += svcGetSystemTick() - t0;
+    return r;
+#else
+    return alAudioFrame_raw(cmd_list, cmd_len, out_buf, out_len);
+#endif
+}
+
+static Acmd *alAudioFrame_raw(Acmd *cmd_list, s32 *cmd_len, s16 *out_buf, s32 out_len)
 {
     ALSynth *synth;
     Acmd *cmd_end = cmd_list;

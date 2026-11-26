@@ -123,3 +123,9 @@ dist/web/mdkr-online-tools.js
 dist/web/mdkr-online-tools.wasm
 dist/web/mdkr-online-tools.js.symbols
 mdkr64.ini.lock
+
+# Golden Balloon 3DS: salidas de compilación
+*.cia
+*.3dsx
+*.elf
+salida_3ds/

@@ -133,7 +133,14 @@ extern void  sndp_set_global_volume(u32 volume);
 extern void  music_jingle_volume_set(u8 volume);
 extern u8    sfxRelativeVolume;
 
+#ifdef __3DS__
+/* Port de 3DS: 22050 Hz en New 3DS; en la 3DS vieja main_3ds.c lo baja (el
+ * sonido cuesta ~3 veces más allí). Debe fijarse antes de iniciar el audio. */
+unsigned g_dkr3dsOutputRate = 22050;
+#define DKR_OUTPUT_RATE   (g_dkr3dsOutputRate)
+#else
 #define DKR_OUTPUT_RATE   22050
+#endif
 #define DKR_AUDIO_CHANNELS 2
 /* osGetCount() ticks at 46.875 MHz (stubs_dkr.c). Used to measure the real
  * per-pump drain so the controller is pump-rate agnostic. */
@@ -675,6 +682,9 @@ void dkr_audio_out_shutdown(void) {
         return;
     }
     s_shutdownComplete = 1;
+#ifdef __3DS__
+    p3ds_audthr_stop();   /* el hilo de sonido no debe sintetizar más */
+#endif
     dkr_audio_service_summary();
     /* Drops the decoded track and unbinds the registry it was read from. Done
      * before the device teardown below, because after this point nothing may
@@ -963,8 +973,22 @@ static void audio_trace_raw16(void) {
 
 /* ===== independently due synthesis service ===== */
 
+#ifdef __3DS__
+extern int g_p3dsNetMatch;
+#endif
 static s32 dkr_choose_frame_samples(void) {
     u32 frameSize = amAudioGetFrameSize();          /* ~2 VI fields of samples */
+#ifdef __3DS__
+    /* Carrera en red: el sonido también decide cosas del juego (una voz solo
+     * se sortea si la anterior ya terminó). Si cada consola sintetizara una
+     * cantidad distinta según cómo va su altavoz, las carreras se separarían.
+     * Así que, en red, siempre el mismo bloque por imagen (como el modo sin
+     * sonido de PC). Si el altavoz va atrasado o adelantado, se nota en el
+     * sonido, nunca en la carrera. */
+    if (g_p3dsNetMatch) {
+        return (s32)frameSize;
+    }
+#endif
     u32 maxSamples = amAudioGetMaxSamples();
     int haveSink = audio_have_sink();
     u32 now = haveSink ? osGetCount() : 0u;
@@ -1152,11 +1176,20 @@ void dkr_audio_advance_fields(unsigned fields, bool rebase) {
         &s_serviceClock, fields, rebase);
 }
 
-void dkr_audio_service_tick(void) {
-    s32 frameSamples;
-    s16 *buf;
-    u32 queued;
+/* Un bloque de sonido (lo que antes hacía dkr_audio_service_tick después de
+ * decidir que tocaba). En 3DS puede correr en el hilo de sonido de otro
+ * núcleo (platform/3ds/audio_thread_3ds.c). */
+static void dkr_audio_synth_quantum(void);
 
+#ifdef __3DS__
+extern int  p3ds_audthr_start(void (*quantum)(void));
+extern int  p3ds_audthr_active(void);
+extern void p3ds_audthr_post(void);
+extern void p3ds_audthr_run_sync(void (*quantum)(void));
+extern void p3ds_audthr_stop(void);
+#endif
+
+void dkr_audio_service_tick(void) {
     s_serviceCalls++;
     if (!mdkr_audio_service_clock_take(&s_serviceClock)) {
         s_serviceIdle++;
@@ -1168,6 +1201,24 @@ void dkr_audio_service_tick(void) {
         s_serviceNotReady++;
         return;
     }
+#ifdef __3DS__
+    /* Sonido en otro núcleo, salvo en carrera en red (allí el sonido debe ir
+     * al paso exacto del juego en las dos consolas). */
+    if (!g_p3dsNetMatch && p3ds_audthr_start(dkr_audio_synth_quantum)) {
+        p3ds_audthr_post();
+        return;
+    }
+    p3ds_audthr_run_sync(dkr_audio_synth_quantum);
+#else
+    dkr_audio_synth_quantum();
+#endif
+}
+
+static void dkr_audio_synth_quantum(void) {
+    s32 frameSamples;
+    s16 *buf;
+    u32 queued;
+
     audio_sync_player_volume();
     frameSamples = dkr_choose_frame_samples();
     if (audio_service_perturb_quantum() > 0 &&
@@ -1228,7 +1279,11 @@ void dkr_audio_service_tick(void) {
      */
     {
         int extra;
-        for (extra = 0; extra < DKR_AUDIO_CATCHUP_BLOCKS; extra++) {
+        for (extra = 0; extra < DKR_AUDIO_CATCHUP_BLOCKS
+#ifdef __3DS__
+             && !g_p3dsNetMatch /* en red, sin bloques de recuperación */
+#endif
+             ; extra++) {
             const s32 catchup = dkr_catchup_frame_samples();
             s16 *catchupBuf;
             if (catchup < 16) {
@@ -1329,3 +1384,14 @@ void dkr_audio_service_summary(void) {
 }
 
 #endif /* NATIVE_PORT */
+
+#if defined(__3DS__)
+/* Para el medidor de rendimiento del port de 3DS: cortes de sonido (el
+ * dispositivo pidió audio y el búfer estaba vacío). */
+unsigned dkr_audio_out_3ds_underruns(void) {
+    MdkrAudioRingStats ring;
+    if (!s_devOpen) return 0u;
+    mdkr_audio_ring_stats(&s_ring, &ring);
+    return (unsigned)ring.underruns;
+}
+#endif

@@ -1,0 +1,199 @@
+#---------------------------------------------------------------------------------
+# Golden Balloon (Diddy Kong Racing) - port a Nintendo 3DS
+#
+# Uso (desde la raíz del proyecto, con devkitPro instalado):
+#     make -f Makefile.3ds -j$(nproc)
+#
+# Resultado: golden_balloon.3dsx (para el Homebrew Launcher).
+# Lo normal es no llamarlo a mano sino con compilar_3ds.sh.
+#---------------------------------------------------------------------------------
+ifeq ($(strip $(DEVKITARM)),)
+$(error "Falta DEVKITARM. Ejecuta: export DEVKITPRO=/opt/devkitpro DEVKITARM=/opt/devkitpro/devkitARM")
+endif
+
+include $(DEVKITARM)/base_tools
+
+TARGET  := golden_balloon
+BUILD   := build-3ds
+
+# Multijugador integrado (v0.90): va siempre encendido (ONLINE=1 por
+# defecto). ONLINE=0 compila una versión de prueba sin multijugador, en otra
+# carpeta de objetos.
+ONLINE ?= 1
+ifeq ($(ONLINE),1)
+BUILD   := build-3ds-red
+endif
+# make LOGS=1: build de prueba que escribe tirones.txt / red_*.txt en la SD.
+LOGS ?= 0
+CTRU    := $(DEVKITPRO)/libctru
+
+APP_TITLE       := Golden Balloon 3DS
+APP_VERSION     := 0.90
+APP_DESCRIPTION := Port de Diddy Kong Racing de PC a 3DS
+APP_AUTHOR      := Vanar
+APP_ICON        := $(CTRU)/default_icon.png
+
+#---------------------------------------------------------------------------------
+# Fuentes
+#---------------------------------------------------------------------------------
+GAME_SRCS   := $(wildcard game/src/*.c game/src/hasm/*.c game/src/hasm_native/*.c)
+
+# Renderer: todo fast3d menos los backends de PC (OpenGL / WebGPU) y el texto
+# con HarfBuzz. gfx_citro3d.c entra por el comodín.
+FAST3D_SRCS := $(filter-out \
+                 platform/fast3d/gfx_opengl.c \
+                 platform/fast3d/gfx_webgpu%.c \
+                 platform/fast3d/screenshot_series.c \
+                 platform/fast3d/gfx_character_text.c, \
+                 $(wildcard platform/fast3d/*.c))
+
+include platform/3ds/sources_3ds.mk
+
+LIB_SRCS    := lib/stb/stb_image_impl.c lib/miniz/miniz.c lib/dr_libs/dr_wav_impl.c
+
+ifeq ($(ONLINE),1)
+GAME_SRCS += game/src/online/online_session.c \
+             game/src/online/online_character_map.c \
+             game/src/online/online_screen_util.c \
+             game/src/online/online_charselect.c \
+             game/src/online/online_vehicleselect.c \
+             game/src/online/online_trackselect.c \
+             game/src/online/online_race_boot.c \
+             game/src/online/online_race_pause.c \
+             game/src/online/online_results.c \
+             game/src/online/online_ceremony.c
+PLATFORM_SRCS += platform/net/party_link.c
+PLATFORM_SRCS += platform/online/online_track_table.c
+endif
+
+SRCS := $(GAME_SRCS) $(FAST3D_SRCS) $(PLATFORM_SRCS) $(LIB_SRCS)
+OBJS := $(addprefix $(BUILD)/,$(SRCS:.c=.o))
+DEPS := $(OBJS:.o=.d)
+
+SHADER_SRC := platform/3ds/shaders/dkr.v.pica
+SHADER_BIN := $(BUILD)/dkr.shbin
+SHADER_OBJ := $(BUILD)/dkr.shbin.o
+SHADER_HDR := $(BUILD)/dkr_shbin.h
+
+#---------------------------------------------------------------------------------
+# Opciones
+#---------------------------------------------------------------------------------
+ARCH := -march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft
+
+DEFINES := -D__3DS__ \
+           -DVERSION_us_v80 -D_LANGUAGE_C -DMODERN_CC -DNON_MATCHING=1 \
+           -DAVOID_UB=1 -DNATIVE_PORT=1 -DF3DDKR_GBI -D_FINALROM \
+           -DSDL_MAIN_HANDLED -DMDKR_3DS=1 -DMDKR_VERSION_STRING=\"3ds-dev\" \
+           -DosGetTime=dkr_ultra_osGetTime
+ifeq ($(ONLINE),1)
+DEFINES += -DMDKR_ENABLE_ONLINE_BETA=1
+endif
+# osGetTime existe en libultra (el juego) y en libctru: se renombra la del juego.
+
+INCLUDES := -Iplatform/3ds/sdl_shim -Iplatform/3ds \
+            -Igame -Igame/src -Igame/include -Igame/libultra -Igame/libultra/src/audio \
+            -Iplatform -Iplatform/fast3d -Iplatform/fast3d_shim \
+            -Ilib/stb -Ilib/miniz -Ilib/dr_libs \
+            -iquote game/include/PR -iquote game/include/sys \
+            -I$(BUILD) -I$(CTRU)/include
+
+# En devkitARM int32_t es "long"; en PC (donde se escribió el port) es "int".
+# Ambos son de 32 bits en ARM, pero GCC 14 los trata como tipos distintos y el
+# código mezcla s32 (int32_t) con int. Se fuerza int32_t = int como en PC.
+INT32_FIX := -U__INT32_TYPE__ -D__INT32_TYPE__=int \
+             -U__UINT32_TYPE__ "-D__UINT32_TYPE__=unsigned int"
+
+# Mismas garantías que el build de PC (-fno-strict-aliasing, -ffp-contract=off,
+# -fcommon) y char con signo como en x86, que es donde se ha probado el port.
+# -fpermissive: avisos de punteros int/long (mismo tamaño en ARM) no son error.
+# -O3: el autor compila la versión de Linux así (probado).
+# -fno-math-errno: sqrtf y similares pasan a ser una instrucción del VFP en vez
+#   de una llamada a libm (no cambia ningún resultado, solo no toca errno).
+CFLAGS := -O3 -g -std=gnu11 -DP3DS_LOGS=$(LOGS) $(ARCH) -mword-relocations -fno-math-errno \
+          -ffunction-sections -fdata-sections \
+          -fno-strict-aliasing -ffp-contract=off -fcommon -fsigned-char \
+          -fpermissive -Wno-incompatible-pointer-types $(INT32_FIX) \
+          -w $(DEFINES) $(INCLUDES)
+
+LDFLAGS := -specs=3dsx.specs -g $(ARCH) -Wl,-Map,$(BUILD)/$(TARGET).map -Wl,--gc-sections
+LIBS    := -L$(CTRU)/lib -lcitro3d -lctru -lm
+
+#---------------------------------------------------------------------------------
+# Reglas
+#---------------------------------------------------------------------------------
+.PHONY: all clean $(TARGET).3dsx $(TARGET).cia  # el .3dsx se rehace siempre (cambia entre build normal y ONLINE=1)
+
+all: $(TARGET).3dsx
+
+$(TARGET).3dsx: $(BUILD)/$(TARGET).elf $(BUILD)/$(TARGET).smdh
+	@echo "==> $@"
+	@3dsxtool $< $@ --smdh=$(BUILD)/$(TARGET).smdh
+
+$(BUILD)/$(TARGET).smdh: $(APP_ICON)
+	@mkdir -p $(BUILD)
+	@smdhtool --create "$(APP_TITLE)" "$(APP_DESCRIPTION)" "$(APP_AUTHOR)" $(APP_ICON) $@
+
+$(BUILD)/$(TARGET).elf: $(SHADER_OBJ) $(OBJS)
+	@echo "==> enlazando $(notdir $@)"
+	@$(CC) $(LDFLAGS) $(SHADER_OBJ) $(OBJS) $(LIBS) -o $@
+
+# Shader de vértices: .v.pica -> .shbin -> objeto + cabecera (dkr_shbin.h)
+$(SHADER_BIN): $(SHADER_SRC)
+	@mkdir -p $(BUILD)
+	@echo "==> shader $(notdir $<)"
+	@picasso -o $@ $<
+
+$(SHADER_OBJ) $(SHADER_HDR) &: $(SHADER_BIN)
+	@cd $(BUILD) && bin2s -a 4 -H dkr_shbin.h dkr.shbin | $(AS) -o dkr.shbin.o
+
+# El renderer incluye la cabecera del shader.
+$(BUILD)/platform/fast3d/gfx_citro3d.o: $(SHADER_HDR)
+
+$(BUILD)/%.o: %.c
+	@mkdir -p $(dir $@)
+	@echo "$<"
+	@$(CC) $(CFLAGS) -MMD -MP -c $< -o $@
+
+#---------------------------------------------------------------------------------
+# .cia instalable (make -f Makefile.3ds cia). Necesita makerom y bannertool;
+# compilar_3ds.sh los descarga solo si faltan. El build ONLINE=1 lleva otro
+# UniqueId y otro nombre, así se pueden tener los dos instalados a la vez.
+#---------------------------------------------------------------------------------
+CIA_DIR      := platform/3ds/cia
+MAKEROM      ?= makerom
+BANNERTOOL   ?= bannertool
+# Versión para distribuir (con multijugador): ID 0xDC3D5.
+CIA_TITLE    := Golden Balloon 3DS
+# v0.90: ID nuevo (antes 0xDC3D5) para que el menú HOME no use la imagen y
+# el sonido guardados de las versiones de prueba.
+CIA_CODE     := CTR-H-GB3D
+CIA_ID       := 0xDC3D7
+ifneq ($(ONLINE),1)
+CIA_TITLE    := Golden Balloon 3DS (sin red)
+CIA_CODE     := CTR-H-DKRN
+CIA_ID       := 0xDC3D6
+endif
+
+.PHONY: cia
+cia: $(TARGET).cia
+
+$(TARGET).cia: $(BUILD)/$(TARGET).elf $(BUILD)/cia_icon.smdh $(BUILD)/cia_banner.bnr $(CIA_DIR)/golden_balloon.rsf
+	@echo "==> $@"
+	@$(MAKEROM) -f cia -major 0 -minor 9 -micro 0 -o $@ -elf $(BUILD)/$(TARGET).elf -rsf $(CIA_DIR)/golden_balloon.rsf \
+	    -target t -exefslogo -icon $(BUILD)/cia_icon.smdh -banner $(BUILD)/cia_banner.bnr \
+	    -DAPP_TITLE="$(CIA_TITLE)" -DAPP_PRODUCT_CODE="$(CIA_CODE)" -DAPP_UNIQUE_ID="$(CIA_ID)"
+
+$(BUILD)/cia_icon.smdh: $(CIA_DIR)/icon.png Makefile.3ds
+	@mkdir -p $(BUILD)
+	@$(BANNERTOOL) makesmdh -s "$(CIA_TITLE)" -l "$(APP_DESCRIPTION)" -p "$(APP_AUTHOR)" \
+	    -i $< -o $@ >/dev/null
+
+$(BUILD)/cia_banner.bnr: $(CIA_DIR)/banner.png $(CIA_DIR)/banner.wav Makefile.3ds
+	@mkdir -p $(BUILD)
+	@$(BANNERTOOL) makebanner -i $(CIA_DIR)/banner.png -a $(CIA_DIR)/banner.wav -o $@ >/dev/null
+
+clean:
+	@echo "limpiando..."
+	@rm -rf $(BUILD) $(TARGET).3dsx $(TARGET).cia
+
+-include $(DEPS)

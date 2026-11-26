@@ -1419,8 +1419,29 @@ s32 cam_get_output_viewport(void) {
     return state->viewport >= 0 ? state->viewport : gActiveCameraID;
 }
 
+#if defined(__3DS__) && MDKR_ENABLE_ONLINE_BETA
+#include "net/net_roster_runtime.h"
+#endif
+#if defined(__3DS__) && MDKR_ENABLE_ONLINE_BETA
+extern int g_p3dsNetMatch;
+extern void p3ds_tirones_log(const char *fmt, ...);
+static int sD3CamLogLines;
+#define D3CAM_LOG(...) do { if (g_p3dsNetMatch && sD3CamLogLines < 200) { \
+        sD3CamLogLines++; p3ds_tirones_log(__VA_ARGS__); } } while (0)
+#else
+#define D3CAM_LOG(...) do { } while (0)
+#endif
 s32 cam_get_output_viewport_layout(void) {
     const MdkrOutputViewState *state = cam_output_view_state();
+#if defined(__3DS__) && MDKR_ENABLE_ONLINE_BETA
+    /* Carrera en red 3DS: cada consola tiene UNA sola vista (su jugador).
+     * Fuera de la carrera (resultados online) el juego volvía a la pantalla
+     * partida de 2 jugadores y recortaba todo a la mitad de arriba. */
+    if (state->layout < 0 && mdkr_net_roster_runtime_active() &&
+        mdkr_net_roster_runtime_viewport_count(0) == 1) {
+        return VIEWPORT_LAYOUT_1_PLAYER;
+    }
+#endif
     return state->layout >= 0 ? state->layout : gViewportLayout;
 }
 
@@ -2258,6 +2279,12 @@ void viewport_scissor(Gfx **dList) {
     height = (u16) GET_VIDEO_HEIGHT(size);
     width = (u16) size;
     numViewports = gViewportLayout;
+#if defined(__3DS__) && MDKR_ENABLE_ONLINE_BETA
+    /* Carrera en red 3DS: el recorte de los dibujos 2D (textos, paneles de
+     * resultados) también debe ser el de pantalla completa de esta consola,
+     * no el de la mitad de arriba de la pantalla partida de 2 jugadores. */
+    numViewports = cam_get_output_viewport_layout();
+#endif
 
     if (numViewports != VIEWPORT_LAYOUT_1_PLAYER) {
         if (numViewports == VIEWPORT_LAYOUT_3_PLAYERS) {

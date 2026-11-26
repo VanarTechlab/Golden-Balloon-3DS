@@ -3291,6 +3291,43 @@ void mode_menu(s32 updateRate) {
 
     gIsPaused = FALSE;
     gPostRaceViewPort = 0;
+#if defined(__3DS__) && MDKR_ENABLE_ONLINE_BETA
+    {
+        /* Botón táctil "MULTIJUGADOR INALAMBRICO": solo se ofrece en el menú
+         * de selección de juego. Cuando las dos consolas ya tienen la ficha
+         * de la partida, se cierra el menú y se entra en la carrera online
+         * (como hace mode_intro() en el arranque directo). */
+        extern int g_p3dsNetMenuHere;
+        extern int p3ds_net_take_start(void);
+        extern s32 gCurrentMenuId;
+        if (gCurrentMenuId == MENU_GAME_SELECT) {
+            g_p3dsNetMenuHere = 3;
+            if (p3ds_net_take_start()) {
+                /* Parar la música y los sonidos del menú: si no, siguen
+                 * sonando debajo de la carrera (sonido doble y el doble de
+                 * trabajo para el sintetizador). */
+                /* El menú de selección de juego bloquea los cambios de
+                 * música (music_change_off): sin desbloquear, music_stop() no
+                 * hace nada y la carrera no puede poner su música. */
+                music_change_on();
+                music_voicelimit_change_on();
+                /* Sin music_channel_reset_all(): encendía las versiones de la
+                 * música de TODOS los personajes a la vez en la selección
+                 * online. La carga de la pista ya reinicia los canales. */
+                music_stop();
+                music_jingle_stop();
+                sndp_stop_all_looped();
+                gameselect_free();
+                unload_level_menu();
+                gCurrDisplayList = gDisplayLists[gSPTaskNum];
+                gDPFullSync(gCurrDisplayList++);
+                gSPEndDisplayList(gCurrDisplayList++);
+                mdkr_online_session_begin(mdkr_net_roster_runtime_launch_descriptor());
+                return;
+            }
+        }
+    }
+#endif
     if (!gIsLoading && gRenderMenu) {
         update_menu_scene(updateRate);
     }

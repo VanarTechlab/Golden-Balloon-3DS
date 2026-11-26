@@ -316,6 +316,21 @@ void audio_init(OSSched *sc) {
         const char *rv = getenv("MDKR_AUDIO_REVERB");
         gDkrReverbEnabled = (rv != NULL && rv[0] == '0') ? FALSE : TRUE;
         alFXEnabled = gDkrReverbEnabled;
+#ifdef __3DS__
+        {
+            /* Old 3DS: sin eco (reverb) para ahorrar procesador; el sonido
+             * directo sigue igual. Cruceta izquierda + tocar en modo técnico
+             * lo cambia (platform_3ds.c). */
+            extern int g_p3dsIsNew3DS;
+            if (!g_p3dsIsNew3DS) {
+                /* MEDIDO 25/11: el juego volvía a encender el eco en cada
+                 * música (sound_reverb_set); con esto se queda apagado. El
+                 * interruptor del modo técnico sigue funcionando. */
+                alFXEnabled = FALSE;
+                gDkrReverbEnabled = FALSE;
+            }
+        }
+#endif
     }
 #endif
 #ifdef NATIVE_PORT

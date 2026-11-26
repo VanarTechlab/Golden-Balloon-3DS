@@ -1144,7 +1144,15 @@ void rain_update(s32 updateRate) {
         rain_lightning(updateRate);
 #endif
         if (gLightningFrequency > 255) {
+#ifdef NATIVE_PORT
+            /* La cortina de lluvia es un cuadro de 4:3. Con la ortho normal se
+             * quedaba en el centro (bandas sin lluvia a los lados en
+             * pantalla ancha); la "fullscreen" la estira hasta cubrir toda
+             * la pantalla, como las transiciones. */
+            mtx_ortho_fullscreen(&gCurrWeatherDisplayList, &gCurrWeatherMatrix);
+#else
             mtx_ortho(&gCurrWeatherDisplayList, &gCurrWeatherMatrix);
+#endif
             for (i = 0; i < 2; i++) {
                 rain_render(&gRainGfx[i], updateRate);
             }

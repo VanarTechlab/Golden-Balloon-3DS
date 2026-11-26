@@ -97,6 +97,18 @@ void mdkr_enh_draw_distance_begin_frame(void) {
                   ? 1.0f
                   : (float) percent / (float) MDKR_DRAW_DISTANCE_MIN_PERCENT;
 
+#ifdef __3DS__
+    /* 3DS: distancia reducida (modo técnico, cruceta abajo + tocar). Solo el
+     * dibujo usa esta escala; el paso fijo de la partida sigue pasando 1.0f. */
+    {
+        extern int g_d3DrawLevel;
+        static const float kObjScale[5] = {1.0f, 0.75f, 0.65f, 0.5f, 0.4f};
+        if (g_d3DrawLevel > 0 && g_d3DrawLevel < 5) {
+            s_scale *= kObjScale[g_d3DrawLevel];
+        }
+    }
+#endif
+
     bias = (int) config->values[MDKR_ENH_LOD_BIAS].number;
     if (bias < MDKR_LOD_BIAS_AUTHORED || bias > MDKR_LOD_BIAS_MAX) {
         bias = MDKR_LOD_BIAS_AUTHORED;

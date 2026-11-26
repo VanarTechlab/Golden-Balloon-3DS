@@ -73,7 +73,8 @@ static int dkr_host_errno(void) {
  *  models, so the call sites read identically on every platform.
  * ======================================================================== */
 static int dkr_fs_sync_file(FILE *file) {
-#if defined(__EMSCRIPTEN__)
+#if defined(__EMSCRIPTEN__) || defined(__3DS__)
+    /* 3DS: fsync no está soportado en la SD; fflush ya se hizo antes. */
     (void) file;
     return 0;                       /* MEMFS; durability is IDBFS's job */
 #elif defined(_WIN32)
@@ -86,6 +87,9 @@ static int dkr_fs_sync_file(FILE *file) {
 #ifndef __EMSCRIPTEN__
 static int dkr_fs_sync_dir(const char *path) {
 #if defined(_WIN32)
+    (void) path;
+    return 0;
+#elif defined(__3DS__)
     (void) path;
     return 0;
 #else
@@ -341,7 +345,19 @@ void *dkr_arena_init(uint32_t size) {
     if (align < 0x10000000u) align = 0x10000000u;
 #endif
     void *p = NULL;
-#ifdef _WIN32
+#if defined(__3DS__)
+    /* 3DS: la memoria "lineal" de libctru está siempre por encima de
+     * 0x10000000 (0x14000000 o 0x30000000), justo lo que pide el comentario de
+     * arriba. Pedir 256 MB de alineación al heap normal (0x08000000) fallaría. */
+    {
+        extern void *linearMemAlign(size_t size, size_t alignment);
+        (void)align;
+        p = linearMemAlign(size, 0x1000);
+        if (p != NULL && (uintptr_t)p < 0x10000000u) {
+            fprintf(stderr, "[MEM] memoria lineal por debajo de 0x10000000: %p\n", p);
+        }
+    }
+#elif defined(_WIN32)
     /* The Windows CRT has neither aligned_alloc (C11) nor posix_memalign;
      * _aligned_malloc is the only over-aligned allocator, it takes (size,
      * align) in the opposite order, and its blocks MUST be released with
@@ -374,7 +390,10 @@ void *dkr_arena_init(uint32_t size) {
 
 void dkr_arena_shutdown(void) {
     if (g_dkrArenaBase != NULL) {
-#ifdef _WIN32
+#if defined(__3DS__)
+        extern void linearFree(void *mem);
+        linearFree(g_dkrArenaBase);
+#elif defined(_WIN32)
         _aligned_free(g_dkrArenaBase);   /* must match _aligned_malloc above */
 #else
         free(g_dkrArenaBase);
@@ -473,10 +492,32 @@ OSThread *__osGetActiveQueue(void) {
     return &s_activeSentinel;
 }
 
+#ifdef __3DS__
+/*
+ * 3DS: el sonido puede ir en otro núcleo (platform/3ds/audio_thread_3ds.c).
+ * En la N64, "apagar interrupciones" impedía que el hilo de sonido entrara a
+ * mitad de una operación sobre la cola de eventos; aquí es un candado real
+ * (recursivo) compartido por el juego y el hilo de sonido.
+ *   mask = osSetIntMask(OS_IM_NONE);  -> toma el candado
+ *   osSetIntMask(mask);               -> lo suelta
+ */
+extern void p3ds_intmask_lock(void);
+extern void p3ds_intmask_unlock(void);
+#define DKR_3DS_IM_HELD 0x5EC0DE01u   /* "valor anterior" que devuelve el cierre */
+u32  __osDisableInt(void)      { p3ds_intmask_lock(); return DKR_3DS_IM_HELD; }
+void __osRestoreInt(u32 f)     { if (f == DKR_3DS_IM_HELD) p3ds_intmask_unlock(); }
+OSIntMask osGetIntMask(void)   { return OS_IM_ALL; }
+OSIntMask osSetIntMask(OSIntMask m) {
+    if (m == (OSIntMask)DKR_3DS_IM_HELD) { p3ds_intmask_unlock(); return OS_IM_NONE; }
+    if (m == OS_IM_NONE)                 { p3ds_intmask_lock();   return (OSIntMask)DKR_3DS_IM_HELD; }
+    return OS_IM_ALL;
+}
+#else
 u32  __osDisableInt(void)      { return 0; }
 void __osRestoreInt(u32 f)     { (void)f; }
 OSIntMask osGetIntMask(void)   { return 0; }
 OSIntMask osSetIntMask(OSIntMask m) { (void)m; return 0; }
+#endif
 
 /* ======================================================================== *
  *  Message queues (ring buffers) + frame pacing
@@ -1962,6 +2003,33 @@ static int eeprom_bounds(u8 addr, s32 byte_count, const void *buffer,
     return 1;
 }
 
+#ifdef __3DS__
+/*
+ * Port de 3DS: guardar en la SD tarda ~600 ms (archivo temporal, renombrar y
+ * rotar 3 copias de seguridad), y el juego guarda al cambiar de menú. Hecho
+ * aquí, paraba el juego entero y cortaba el sonido. Ahora la partida se
+ * actualiza en memoria al instante y un hilo de fondo (platform_3ds.c) la
+ * escribe en la SD poco después. Al salir del juego se espera a que termine.
+ */
+extern void p3ds_save_lock(void);
+extern void p3ds_save_unlock(void);
+extern void p3ds_saver_request(void);
+static void dkr_eeprom_publish_3ds(const u8 image[DKR_EEPROM_BYTES]) {
+    p3ds_save_lock();
+    memcpy(s_eeprom, image, sizeof(s_eeprom));
+    p3ds_save_unlock();
+    p3ds_saver_request();
+}
+/* Lo llama el hilo de guardado: escribe la última imagen en la SD. */
+int dkr_eeprom_flush_now_3ds(void) {
+    u8 image[DKR_EEPROM_BYTES];
+    p3ds_save_lock();
+    memcpy(image, s_eeprom, sizeof(image));
+    p3ds_save_unlock();
+    return eeprom_store_image(image);
+}
+#endif
+
 s32 osEepromProbe(OSMesgQueue *mq) { (void)mq; return EEPROM_TYPE_4K; }
 s32 osEepromRead(OSMesgQueue *mq, u8 addr, u8 *buf) {
     size_t offset;
@@ -1989,10 +2057,14 @@ s32 osEepromWrite(OSMesgQueue *mq, u8 addr, u8 *buf) {
     }
     memcpy(candidate, s_eeprom, sizeof(candidate));
     memcpy(candidate + offset, buf, EEPROM_BLOCK_SIZE);
+#ifdef __3DS__
+    dkr_eeprom_publish_3ds(candidate);
+#else
     if (!eeprom_store_image(candidate)) {
         return -1;
     }
     memcpy(s_eeprom, candidate, sizeof(s_eeprom));
+#endif
     return 0;
 }
 s32 osEepromLongRead(OSMesgQueue *mq, u8 addr, u8 *buf, s32 n) {
@@ -2018,10 +2090,14 @@ s32 osEepromLongWrite(OSMesgQueue *mq, u8 addr, u8 *buf, s32 n) {
     }
     memcpy(candidate, s_eeprom, sizeof(candidate));
     memcpy(candidate + offset, buf, (size_t) n);
+#ifdef __3DS__
+    dkr_eeprom_publish_3ds(candidate);
+#else
     if (!eeprom_store_image(candidate)) {
         return -1;
     }
     memcpy(s_eeprom, candidate, sizeof(s_eeprom));
+#endif
     return 0;
 }
 

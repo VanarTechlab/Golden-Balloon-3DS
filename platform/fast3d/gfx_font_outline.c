@@ -653,6 +653,20 @@ static bool render_glyph(stbtt_fontinfo *info, int codepoint,
     origin_x += (int)((uint32_t)region->x * upscale);
     origin_y += (int)((uint32_t)region->y * upscale);
 
+#ifdef __3DS__
+    /* Port de 3DS: si la letra vectorial sale vacía o casi (pasaba con la
+     * "I"), se usa la original ampliada en vez de dejar el hueco. */
+    {
+        uint32_t ink = 0;
+        for (size_t k = 0; k < (size_t)dst_w * (size_t)dst_h; k++) {
+            if (g_glyph_buf[k] >= 128) ink++;
+        }
+        if (ink < upscale * upscale) {
+            return false;
+        }
+    }
+#endif
+
     for (uint32_t y = 0; y < (uint32_t)dst_h; y++) {
         uint32_t dy = (uint32_t)origin_y + y;
         if (dy >= out_h) {
@@ -693,7 +707,29 @@ static bool render_glyph(stbtt_fontinfo *info, int codepoint,
     return true;
 }
 
+#ifdef __3DS__
+/* Medidor de tirones del port de 3DS: tiempo redibujando fuentes a 4x. */
+extern uint64_t svcGetSystemTick(void);
+uint64_t g_p3dsTicksOutline;
+static bool gfx_font_outline_render_rgba_raw(
+    GfxFontFace face, const uint8_t *source, uint32_t width, uint32_t height,
+    uint32_t upscale, const GfxFontAtlasRegion *regions, size_t region_count,
+    uint8_t *output, size_t output_size);
 bool gfx_font_outline_render_rgba(
+    GfxFontFace face, const uint8_t *source, uint32_t width, uint32_t height,
+    uint32_t upscale, const GfxFontAtlasRegion *regions, size_t region_count,
+    uint8_t *output, size_t output_size) {
+    uint64_t t0 = svcGetSystemTick();
+    bool r = gfx_font_outline_render_rgba_raw(face, source, width, height,
+                                              upscale, regions, region_count,
+                                              output, output_size);
+    g_p3dsTicksOutline += svcGetSystemTick() - t0;
+    return r;
+}
+static bool gfx_font_outline_render_rgba_raw(
+#else
+bool gfx_font_outline_render_rgba(
+#endif
     GfxFontFace face, const uint8_t *source, uint32_t width, uint32_t height,
     uint32_t upscale, const GfxFontAtlasRegion *regions, size_t region_count,
     uint8_t *output, size_t output_size) {
@@ -751,6 +787,31 @@ bool gfx_font_outline_render_rgba(
         }
         if (!region_ink_box(source, width, height, region, &x0, &y0, &x1,
                             &y1)) {
+#ifdef __3DS__
+            /* Port de 3DS: una letra con trazo muy fino y tenue (la "I" de
+             * SmallFont) no llega al umbral de tinta y se trataba como un
+             * espacio: desaparecía. Si la celda tiene algún píxel visible,
+             * se copian los píxeles originales ampliados. */
+            {
+                bool any = false;
+                for (uint32_t yy = 0; yy < region->height && !any; yy++) {
+                    uint32_t sy = (uint32_t)region->y + yy;
+                    if (sy >= height) break;
+                    for (uint32_t xx = 0; xx < region->width; xx++) {
+                        uint32_t sx = (uint32_t)region->x + xx;
+                        if (sx >= width) break;
+                        if (source[((size_t)sy * width + sx) * 4u + 3u] > 8) {
+                            any = true;
+                            break;
+                        }
+                    }
+                }
+                if (any) {
+                    blit_region_nearest(source, width, height, upscale, region,
+                                        output, out_w);
+                }
+            }
+#endif
             continue;                    /* a space: nothing to draw */
         }
         region_colour(source, width, height, region, rgb);
