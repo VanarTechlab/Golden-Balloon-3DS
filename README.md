@@ -25,7 +25,8 @@ Necesitas tu propia copia (ROM de tu cartucho).
 - Old 3DS / 2DS: jugable, con limitaciones (ver la tabla de abajo).
 - Renderer propio con citro3d (`platform/fast3d/gfx_citro3d.c`).
 - Instalable como `.cia` (icono, banner y melodía propios) o `.3dsx`.
-- Multijugador entre consolas en fase **beta**.
+- Multijugador inalámbrico entre 2 consolas, en fase **beta**: botón táctil
+  "MULTIJUGADOR INALAMBRICO" en el menú de Aventura / Tracks.
 
 ## Diferencias entre New 3DS y Old 3DS
 
