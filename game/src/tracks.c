@@ -4206,7 +4206,7 @@ tally:
  * la caja del segmento. */
 extern int g_d3DrawLevel;
 static s32 d3_segment_too_far(s32 segmentIndex) {
-    static const f32 kSegDist[5] = {0.0f, 8000.0f, 6500.0f, 4500.0f, 3600.0f};
+    static const f32 kSegDist[5] = {0.0f, 8000.0f, 6500.0f, 4500.0f, 3780.0f};
     LevelModelSegmentBoundingBox *bb;
     f32 cx, cy, cz, px, py, pz;
     if (g_d3DrawLevel <= 0 || g_d3DrawLevel > 4 || gSceneActiveCamera == NULL ||

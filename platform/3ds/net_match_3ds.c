@@ -31,6 +31,13 @@ int g_p3dsNetHost;  /* 1 = esta consola es la anfitriona */
 P3dsNetUi g_p3dsNetUi;
 int g_p3dsNetMenuHere;
 int g_p3dsNetRacerBucket = 2; /* corredores en red: 0 = 2, 1 = 4, 2 = 6 (con IA) */
+/* v0.90b: 1 = esta carrera en red va con 4 corredores porque alguna de las dos
+ * consolas es una 3DS vieja. Lo decide el anfitrión y lo manda en la ficha de
+ * la carrera, así las dos consolas usan siempre el mismo número. */
+int g_p3dsNetFew = 0;
+extern int g_p3dsIsNew3DS;
+static int s_peerOld;               /* anfitrión: el invitado es una 3DS vieja */
+static int s_rxDescFew;             /* invitado: decisión que vino con la ficha */
 
 #if MDKR_ENABLE_ONLINE_BETA
 
@@ -59,6 +66,7 @@ extern Object **get_racer_objects(int *numRacers);
 #define NM_T_INPUT   3
 #define NM_T_LOBBY   4             /* anfitrión -> invitado: estado de la sala */
 #define NM_T_INTENT  5             /* invitado -> anfitrión: lo que elige */
+#define NM_T_INFO    6             /* invitado -> anfitrión: es 3DS vieja (v0.90b) */
 #define NM_EP_HOST   0x484F5354ull /* 'HOST': id de la consola anfitriona */
 #define NM_EP_GUEST  0x47554553ull /* 'GUES': id de la consola invitada */
 #define NM_DELAY     2
@@ -180,6 +188,7 @@ static void nm_send_desc(void) {
     memset(&p, 0, sizeof(p));
     p.magic = NM_MAGIC;
     p.type = NM_T_DESC;
+    p.pad[1] = (u8)(g_p3dsNetFew ? 1 : 0);   /* v0.90b: 4 corredores */
     memcpy(p.desc, s_descBytes, sizeof(p.desc));
     udsSendTo(UDS_BROADCAST_NETWORKNODEID, NM_CHANNEL, UDS_SENDFLAG_Default,
               &p, sizeof(p));
@@ -243,12 +252,14 @@ static void nm_pump(bool *gotAck, bool *gotDesc) {
                         d.manifest.match_epoch > s_installedEpoch &&
                         !s_pendingDesc) {
                         s_rxDesc = d;
+                        s_rxDescFew = u.desc.pad[1] ? 1 : 0;
                         s_pendingDesc = true;
                     }
                 } else if (gotDesc && !*gotDesc &&
                     mdkr_match_launch_descriptor_decode(
                         u.desc.desc, sizeof(u.desc.desc), &s_desc)) {
                     *gotDesc = true;
+                    g_p3dsNetFew = u.desc.pad[1] ? 1 : 0;
                 }
                 nm_send_ack(); /* también durante la carrera, por si se perdió */
             }
@@ -260,6 +271,9 @@ static void nm_pump(bool *gotAck, bool *gotDesc) {
                 s_lobby = u.lob.lobby;
                 s_haveLobby = true;
             }
+            break;
+        case NM_T_INFO:
+            if (s_host && got >= 8) s_peerOld = ((u8 *)&u)[5] ? 1 : 0;
             break;
         case NM_T_INTENT:
             if (s_host && got == sizeof(NmIntentPkt)) {
@@ -458,6 +472,7 @@ static void nm_build_desc(void) {
     u64 seed = svcGetSystemTick();
     unsigned i;
     memset(&s_desc, 0, sizeof(s_desc));
+    g_p3dsNetFew = (!g_p3dsIsNew3DS || s_peerOld) ? 1 : 0;
     s_desc.version = MDKR_MATCH_LAUNCH_DESCRIPTOR_VERSION;
     m->match_epoch = 1;
     m->protocol_version = 1;
@@ -740,6 +755,8 @@ static void nl_host_build_race(void) {
     u64 seed = svcGetSystemTick();
     unsigned i, n = 0;
     memset(&m, 0, sizeof(m));
+    /* v0.90b: si alguna consola es una 3DS vieja, 4 corredores. */
+    g_p3dsNetFew = (!g_p3dsIsNew3DS || s_peerOld) ? 1 : 0;
     m.match_epoch = s_lobby.match_epoch;
     m.protocol_version = 1;
     memcpy(m.build_id, s_compat.build_id, sizeof(m.build_id));
@@ -795,7 +812,7 @@ static void nl_send_intent(void) {
 static void nl_common_begin(void) {
     s_lobbyMode = 1;
     g_p3dsNetHost = s_host ? 1 : 0;
-    if (g_p3dsDebugMode) {
+    if (P3DS_LOGS && g_p3dsDebugMode) {
         /* Modo técnico: los mensajes de las pantallas online de Golden Balloon
          * ("[online-session] ...", "[online-results] ...") van a un archivo,
          * para saber por qué se cierra o se queda esperando. */
@@ -869,6 +886,16 @@ static void nl_frame(void) {
     } else if (!s_host && s_haveMyIntent && s_lobbyFrames % 10 == 0) {
         nl_send_intent(); /* repetir por si se perdió */
     }
+    if (!s_host && s_lobbyFrames % 15 == 3) {
+        /* v0.90b: decirle al anfitrión si esta consola es una 3DS vieja. */
+        u8 info[8] = { 0 };
+        const u32 mg = NM_MAGIC;
+        memcpy(info, &mg, 4);
+        info[4] = NM_T_INFO;
+        info[5] = (u8)(g_p3dsIsNew3DS ? 0 : 1);
+        udsSendTo(UDS_HOST_NETWORKNODEID, NM_CHANNEL, UDS_SENDFLAG_Default,
+                  info, sizeof(info));
+    }
 
     if (s_host) {
         const MdkrOnlinePhase before = s_lobby.phase;
@@ -915,6 +942,7 @@ static void nl_frame(void) {
         }
     } else if (s_pendingDesc) {
         s_desc = s_rxDesc;
+        g_p3dsNetFew = s_rxDescFew;
         s_pendingDesc = false;
         if (mdkr_match_launch_descriptor_encode(&s_desc, s_descBytes, sizeof(s_descBytes)) &&
             nm_install()) {

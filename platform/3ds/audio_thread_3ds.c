@@ -67,7 +67,17 @@ unsigned g_p3dsAudThrDropped;           /* bloques descartados por ir atrasado *
 
 static void audthr_drain_locked(void) {
     while (__atomic_load_n(&s_pending, __ATOMIC_ACQUIRE) > 0 && !s_quit) {
+        /* v0.90b: en la N64 el hilo de sonido tenía más prioridad que el
+         * juego, así que el juego NUNCA corría en mitad de un bloque de
+         * sonido. Aquí el hilo va en otro núcleo, en paralelo: si el juego
+         * cambia una voz (empezar/parar un sonido, tono, volumen) justo
+         * mientras se calcula el bloque, el estado de las voces se puede
+         * estropear (sonido del kart que desaparece o cambia, música que
+         * suena mal). Se toma el mismo candado que usa el juego
+         * (osSetIntMask) durante cada bloque: el juego espera a que acabe. */
+        p3ds_intmask_lock();
         s_quantum();
+        p3ds_intmask_unlock();
         __atomic_sub_fetch(&s_pending, 1, __ATOMIC_ACQ_REL);
     }
 }

@@ -129,3 +129,7 @@ mdkr64.ini.lock
 *.3dsx
 *.elf
 salida_3ds/
+
+# Copias de seguridad locales
+*.bak_*
+*.bak

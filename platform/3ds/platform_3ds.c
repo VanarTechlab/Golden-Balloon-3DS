@@ -156,7 +156,7 @@ static void p3ds_debug_touch(void) {
                g_d3DrawLevel == 1 ? "1 obj 75% / esc 8000" :
                g_d3DrawLevel == 2 ? "2 obj 65% / esc 6500" :
                g_d3DrawLevel == 3 ? "3 obj 50% / esc 4500" :
-                                    "4 obj 40% / esc 3600");
+                                    "4 obj 42% / esc 3780");
         return;
     }
     if (hidKeysHeld() & KEY_DLEFT) {
@@ -310,8 +310,7 @@ static void p3ds_input_pump(void) {
         } else if (g_p3dsDebugMode) {
             p3ds_debug_touch();
         } else if (touchDown) {
-            /* Modo normal: tocar la pantalla inferior oculta/muestra los fps. */
-            g_p3dsShowFps ^= 1;
+            /* Modo normal: el contador de fps no se usa (v0.90). */
         }
     }
 

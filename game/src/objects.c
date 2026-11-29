@@ -4311,6 +4311,18 @@ void track_setup_racers(Vehicle vehicle, u32 entranceID, s32 playerCount) {
         gRollingDemo = TRUE;
         D_8011AD3C = 2;
     }
+#ifdef __3DS__
+    {
+        /* v0.90b: en la 3DS vieja, carreras de 1 jugador con 6 corredores
+         * (1 + 5 de la IA) en vez de 8, para ir más fluido. La carrera en red
+         * ya decide su número aparte (4 si hay una 3DS vieja). */
+        extern int g_p3dsIsNew3DS;
+        extern int g_p3dsNetMatch;
+        if (!g_p3dsIsNew3DS && !g_p3dsNetMatch && gNumRacers > 6 && numPlayers <= 6) {
+            gNumRacers = 6;
+        }
+    }
+#endif
 #ifdef NATIVE_PORT
     if (mdkr_trace_enabled() && gRollingDemo) {
         mdkr_trace("demo_vehicle: level=%d requested=%d path=%d racer=%d",

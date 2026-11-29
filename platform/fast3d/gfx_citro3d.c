@@ -1763,7 +1763,7 @@ static bool c3d_start_frame(void) {
  * Arriba a la derecha: fps de los últimos 0,5 s (grande; verde >= 29,
  * amarillo >= 20, rojo menos) y, debajo, la imagen más lenta de ese rato en
  * ms. Tocar la pantalla inferior lo oculta/muestra (platform_3ds.c). */
-int g_p3dsShowFps = 1;
+int g_p3dsShowFps = 0; /* contador de fps apagado (v0.90); modo técnico lo enciende */
 static const uint16_t k_digit3x5[10] = {
     0x7B6F, 0x2C97, 0x73E7, 0x73CF, 0x5BC9, 0x79CF, 0x79EF, 0x7249, 0x7BEF, 0x7BCF
 };

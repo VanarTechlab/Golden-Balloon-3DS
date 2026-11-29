@@ -102,7 +102,7 @@ void mdkr_enh_draw_distance_begin_frame(void) {
      * dibujo usa esta escala; el paso fijo de la partida sigue pasando 1.0f. */
     {
         extern int g_d3DrawLevel;
-        static const float kObjScale[5] = {1.0f, 0.75f, 0.65f, 0.5f, 0.4f};
+        static const float kObjScale[5] = {1.0f, 0.75f, 0.65f, 0.5f, 0.42f};
         if (g_d3DrawLevel > 0 && g_d3DrawLevel < 5) {
             s_scale *= kObjScale[g_d3DrawLevel];
         }

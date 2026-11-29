@@ -202,20 +202,9 @@ int main(int argc, char **argv) {
     cia_mark("3 consola");
     hidScanInput();
     {
-        /* Prueba de red local (multijugador, paso 1): durante 1,5 s se puede
-         * tocar la pantalla de abajo o pulsar L. En Azahar, tocar = hacer
-         * clic con el ratón en la pantalla de abajo. */
+        /* Multijugador local: mantener L al abrir el juego. Sin pantalla de
+         * pregunta ni espera (v0.90). */
         bool netTest = (hidKeysHeld() & KEY_L) != 0;
-        int f;
-        if (!netTest) {
-            printf("Toca la pantalla de abajo (o L) para\nla prueba de red...\n");
-            for (f = 0; f < 90 && aptMainLoop(); f++) {
-                hidScanInput();
-                if (hidKeysHeld() & (KEY_L | KEY_TOUCH)) { netTest = true; break; }
-                gspWaitForVBlank();
-            }
-            printf("\x1b[2J");
-        }
         if (!netTest) goto no_net_test;
     }
     {
@@ -262,14 +251,16 @@ no_net_test:
     signal(SIGABRT, on_abort_signal);
     atexit(on_exit_handler);
 
-    printf("\x1b[33mGolden Balloon 3DS\x1b[0m v0.90\n");
-    printf("Diddy Kong Racing - decomp DavidSM64\n");
-    printf("Modo: %s\n", g_p3dsDebugMode
-           ? "\x1b[36mtecnico\x1b[0m (consola y medidor)"
-           : "normal (manten SELECT al abrir para el modo tecnico)");
-    printf("Consola: %s\n\n", g_p3dsIsNew3DS
-           ? "\x1b[32mNew 3DS\x1b[0m (804 MHz, mejoras activas)"
-           : "\x1b[33m3DS / 2DS\x1b[0m (268 MHz, modo basico)");
+    /* Texto de arranque (versión, modo, New/Old 3DS): solo en modo técnico.
+     * La detección New/Old se sigue haciendo, pero ya no se muestra. */
+    if (g_p3dsDebugMode) {
+        printf("\x1b[33mGolden Balloon 3DS\x1b[0m v0.90\n");
+        printf("Diddy Kong Racing - decomp DavidSM64\n");
+        printf("Modo: \x1b[36mtecnico\x1b[0m (consola y medidor)\n");
+        printf("Consola: %s\n\n", g_p3dsIsNew3DS
+               ? "\x1b[32mNew 3DS\x1b[0m (804 MHz, mejoras activas)"
+               : "\x1b[33m3DS / 2DS\x1b[0m (268 MHz, modo basico)");
+    }
 
     mkdir("sdmc:/3ds", 0777);
     mkdir(DKR_3DS_DIR, 0777);
@@ -292,24 +283,24 @@ no_net_test:
     (void)mdkr_display_set_aspect("5:3");
 
     cia_mark("5 cargando ROM");
-    printf("Cargando ROM...\n");
+    if (g_p3dsDebugMode) printf("Cargando ROM...\n");
     if (platformInitRom(DKR_3DS_ROM_PATH) != 0) {
         fatal_wait("La ROM no es valida (se necesita US 1.1 o EU 1.1).");
         s_normalExit = true;
         gfxExit();
         return 1;
     }
-    printf("ROM OK\n");
+    if (g_p3dsDebugMode) printf("ROM OK\n");
 
     platform_input_init();
 
     cia_mark("6 iniciando audio");
-    printf("Iniciando audio...\n");
+    if (g_p3dsDebugMode) printf("Iniciando audio...\n");
     dkr_audio_out_init();
     cia_mark("7 audio OK");
     audioInitialized = true;
 
-    printf("Iniciando renderer...\n");
+    if (g_p3dsDebugMode) printf("Iniciando renderer...\n");
     gfx_set_dimensions(400u, 240u);
     if (!gfx_init(&gfx_citro3d_api)) {
         fatal_wait("No se pudo iniciar citro3d.");
@@ -323,8 +314,8 @@ no_net_test:
                                      platform_present_config_apply);
     camera_obstruction_runtime_install_config_apply();
 
-    printf("Arrancando el juego...\n");
-    printf("(START+SELECT = salir)\n\n");
+    if (g_p3dsDebugMode) printf("Arrancando el juego...\n");
+    if (g_p3dsDebugMode) printf("(START+SELECT = salir)\n\n");
     if (g_p3dsBottomHud) {
         /* A partir de aquí la pantalla inferior es del HUD. */
         devoptab_list[STD_OUT] = &s_nullOut;

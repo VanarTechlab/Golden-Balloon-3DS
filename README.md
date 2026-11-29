@@ -22,10 +22,36 @@ Necesitas tu propia copia (ROM de tu cartucho).
   carrera, y el mapa y el progreso (globos, trofeos, llaves) en el modo aventura.
 - Juego completo: aventura, carreras y contrarreloj con kart, aerodeslizador y avión.
 - New 3DS: 804 MHz, sonido en el núcleo 2 y más distancia de dibujado (30 fps).
-- Old 3DS / 2DS: menos distancia de dibujado y sonido aligerado.
+- Old 3DS / 2DS: jugable, con limitaciones (ver la tabla de abajo).
 - Renderer propio con citro3d (`platform/fast3d/gfx_citro3d.c`).
 - Instalable como `.cia` (icono, banner y melodía propios) o `.3dsx`.
 - Multijugador entre consolas en fase **beta**.
+
+## Diferencias entre New 3DS y Old 3DS
+
+El juego detecta la consola y se ajusta solo. En las 3DS / 2DS antiguas va más
+lento y tiene estas limitaciones:
+
+| | New 3DS / New 2DS XL | Old 3DS / 2DS |
+|---|---|---|
+| Velocidad | 30 fps | unos 12 fps |
+| Corredores (1 jugador) | 8 | 6 (tú + 5 IA) |
+| Corredores (multijugador) | 6 | 4 |
+| Distancia de dibujado | objetos al 75 % | objetos al 42 %, escenario más corto |
+| Eco en el sonido | Sí | No |
+| Niebla | No | No |
+
+- En Old 3DS, en algunas pistas se nota a lo lejos que el escenario aún no está dibujado.
+- Las copas (trofeos) en 1 jugador se corren con 6 corredores en Old 3DS.
+- Multijugador entre una New 3DS y una Old 3DS: las dos usan 4 corredores para ir sincronizadas.
+
+## Novedades de v0.90
+
+- Primera versión pública.
+- Arreglado: el sonido podía estropearse al azar en New 3DS (sonido del kart que
+  desaparecía o cambiaba, música con cortes).
+- Old 3DS: 6 corredores en 1 jugador, 4 en multijugador, distancia de dibujado al 42 %.
+- Arranque directo (sin pantallas de prueba) y sin contador de fps.
 
 ## ROM
 

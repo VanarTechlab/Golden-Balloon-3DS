@@ -2830,6 +2830,14 @@ s16 gAdvTrackInitObjectIndices[18] = { 0x0004, 0x0000, 0x0001, 0x0018, 0x0019, 0
 s16 gAdvTrackInitImageIndices[6] = { 7, 0, 1, 2, 3, -1 };
 
 s32 gRankingPlayerCount = 8; // Number of racers in trophy race? (1 to 8)
+
+/* v0.90b: corredores en una carrera de 1 jugador (8; 6 en la 3DS vieja). */
+#ifdef __3DS__
+extern int g_p3dsIsNew3DS;
+static s32 p3ds_racers_1p(void) { return g_p3dsIsNew3DS ? 8 : 6; }
+#else
+static s32 p3ds_racers_1p(void) { return 8; }
+#endif
 s32 gTrophyRaceWorldId = 0;
 s32 gTrophyRaceRound = 0; // Rounds 1 - 4 (as 0 - 3)
 s32 gPrevTrophyRaceRound = 0;
@@ -16563,7 +16571,7 @@ void menu_trophy_race_rankings_init(void) {
                                       : ((gNumberOfActivePlayers == 2 ||
                                           is_in_two_player_adventure())
                                              ? get_multiplayer_racer_count()
-                                             : 8));
+                                             : p3ds_racers_1p()));
     }
 #endif
     gMenuStage = RANKINGS_ENTER;
@@ -16596,7 +16604,7 @@ void menu_trophy_race_rankings_init(void) {
     } else if ((gNumberOfActivePlayers == 2) || (is_in_two_player_adventure())) {
         gRankingPlayerCount = get_multiplayer_racer_count();
     } else {
-        gRankingPlayerCount = 8;
+        gRankingPlayerCount = p3ds_racers_1p();
     }
 #ifdef NATIVE_PORT
     /* The authored sources yield 3/4 active players, 2/4/6 multiplayer racers,
@@ -18335,9 +18343,11 @@ void menu_online_versus_race_setup(s32 trackId, s32 canonicalPlayers) {
          * demás puestos hasta 6 corredores los lleva la IA (la simulan igual
          * las dos consolas). 0 = 2, 1 = 4, 2 = 6 corredores. */
         extern int g_p3dsNetRacerBucket;
-        if (g_p3dsNetRacerBucket > gMultiplayerSelectedNumberOfRacers &&
-            g_p3dsNetRacerBucket <= 2) {
-            gMultiplayerSelectedNumberOfRacers = g_p3dsNetRacerBucket;
+        extern int g_p3dsNetFew;
+        /* v0.90b: con una 3DS vieja en la carrera, máximo 4 corredores. */
+        int bucket = g_p3dsNetFew ? 1 : g_p3dsNetRacerBucket;
+        if (bucket > gMultiplayerSelectedNumberOfRacers && bucket <= 2) {
+            gMultiplayerSelectedNumberOfRacers = bucket;
         }
     }
 #endif
