@@ -2834,7 +2834,7 @@ s32 gRankingPlayerCount = 8; // Number of racers in trophy race? (1 to 8)
 /* v0.90b: corredores en una carrera de 1 jugador (8; 6 en la 3DS vieja). */
 #ifdef __3DS__
 extern int g_p3dsIsNew3DS;
-static s32 p3ds_racers_1p(void) { return g_p3dsIsNew3DS ? 8 : 6; }
+static s32 p3ds_racers_1p(void) { return 8; } /* 08/12: Vanar vuelve a 8 también en la Old (antes 6) */
 #else
 static s32 p3ds_racers_1p(void) { return 8; }
 #endif
@@ -9854,9 +9854,19 @@ void menu_character_select_init(void) {
         baseCharacterSelectData = gCharacterSelectBytesDefault;
         baseCharacterCount = ARRAY_COUNT(gCharacterSelectBytesDefault);
     }
+#ifdef __3DS__
+    /* 08/12 (Vanar): en las 3DS viejas la selección de personaje no muestra a
+     * Taj, Wizpig ni Terry (12 personajes animados = ~10 fps en la 2DS). Solo
+     * la pantalla de 1 jugador: el multijugador usa sus propias pantallas. */
+    extern int g_p3dsIsNew3DS;
+    if (g_p3dsIsNew3DS && (taj_mod_is_enabled() ||
+        mod_racer_is_enabled(MOD_RACER_WIZPIG) ||
+        mod_racer_is_enabled(MOD_RACER_TERRY))) {
+#else
     if (taj_mod_is_enabled() ||
         mod_racer_is_enabled(MOD_RACER_WIZPIG) ||
         mod_racer_is_enabled(MOD_RACER_TERRY)) {
+#endif
         charselect_build_taj_table(baseCharacterSelectData, baseCharacterCount,
                                    is_drumstick_unlocked(), ttUnlocked);
     } else {

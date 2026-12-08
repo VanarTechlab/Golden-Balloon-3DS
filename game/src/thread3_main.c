@@ -1929,6 +1929,13 @@ void main_game_loop(void) {
 
 #ifdef NATIVE_PORT
     logicUpdateRate = video_logic_update_rate(sLogicUpdateRate);
+#ifdef __3DS__
+    {   /* medidor "juego": pasadas del bucle (ticks) y cuántas sin dibujo */
+        extern unsigned g_p3dsLoopTicks, g_p3dsLoopElided;
+        g_p3dsLoopTicks++;
+        if (present_sched_should_elide_render()) g_p3dsLoopElided++;
+    }
+#endif
     present_sched_note_game_update((unsigned)sLogicUpdateRate,
                                    (unsigned)logicUpdateRate);
     elideCatchupRender = present_sched_should_elide_render();
@@ -2092,7 +2099,17 @@ void main_game_loop(void) {
             mode_menu(logicUpdateRate);
             break;
         case GAMEMODE_INGAME: // In game (Controlling a character)
+#ifdef __3DS__
+        {   /* medidor "juego" (07/12): tiempo de mode_game por imagen */
+            extern unsigned long long svcGetSystemTick(void);
+            extern unsigned long long g_p3dsModeTk;
+            const unsigned long long t0 = svcGetSystemTick();
             mode_game(logicUpdateRate);
+            g_p3dsModeTk += svcGetSystemTick() - t0;
+        }
+#else
+            mode_game(logicUpdateRate);
+#endif
             break;
 #if MDKR_ENABLE_ONLINE_BETA
         // Separated online boot path (beta). GAMEMODE_ONLINE_SESSION aliases the
@@ -2488,7 +2505,17 @@ void mode_game(s32 updateRate) {
 #endif
     // Update all objects
     if (!is_game_paused()) {
+#ifdef __3DS__
+        {
+            extern unsigned long long svcGetSystemTick(void);
+            extern unsigned long long g_p3dsObjTk;
+            const unsigned long long t0 = svcGetSystemTick();
+            obj_update(updateRate);
+            g_p3dsObjTk += svcGetSystemTick() - t0;
+        }
+#else
         obj_update(updateRate);
+#endif
         if (check_if_showing_cutscene_camera() == 0 || get_race_countdown()) {
             if (buttonPressedInputs & START_BUTTON && level_properties_get() == 0 && gDrumstickSceneLoadTimer == 0 &&
                 gGameMode == GAMEMODE_INGAME && gPostRaceViewPort == FALSE && gLevelLoadTimer == 0 &&
@@ -2634,8 +2661,19 @@ void mode_game(s32 updateRate) {
         extern void mdkr_render_census_pre(void);
         extern void mdkr_render_census_post(void);
         mdkr_render_census_pre();
+#ifdef __3DS__
+        {
+            extern unsigned long long svcGetSystemTick(void);
+            extern unsigned long long g_p3dsSceneTk;
+            const unsigned long long t0 = svcGetSystemTick();
+            render_scene(&gCurrDisplayList, &gGameCurrMatrix, &gGameCurrVertexList,
+                         &gGameCurrTriList, updateRate);
+            g_p3dsSceneTk += svcGetSystemTick() - t0;
+        }
+#else
         render_scene(&gCurrDisplayList, &gGameCurrMatrix, &gGameCurrVertexList,
                      &gGameCurrTriList, updateRate);
+#endif
         mdkr_render_census_post();
     }
 #else
@@ -3150,6 +3188,15 @@ Vehicle get_level_default_vehicle(void) {
  * Calls level_load() with the same arguments, but also does some other stuff.
  * Used for menus.
  */
+#ifdef __3DS__
+/* 08/12: medidor de la carga de menús en la Old (qué parte tarda). */
+extern unsigned long long svcGetSystemTick(void);
+extern void p3ds_tirones_log(const char *fmt, ...);
+#define LM_T(var) unsigned long long var = svcGetSystemTick()
+#define LM_MS(a, b) ((double)((b) - (a)) / 268111.856)
+#else
+#define LM_T(var)
+#endif
 void load_level_menu(s32 levelId, s32 numberOfPlayers, s32 entranceId, Vehicle vehicleId, s32 cutsceneId) {
 #ifdef NATIVE_PORT
     /* The level apply boundary, for the same reason as load_level_game's. A
@@ -3163,15 +3210,27 @@ void load_level_menu(s32 levelId, s32 numberOfPlayers, s32 entranceId, Vehicle v
         (s32)(((u32)(u16)vehicleId << 16) |
               ((u32)cutsceneId & 0xFFFFu)));
 #endif
+    LM_T(lmA);
     mempool_free_timer(0);
     cam_init();
     load_game_text_table();
+    LM_T(lmB);
     level_load(levelId, numberOfPlayers, entranceId, vehicleId, cutsceneId);
+    LM_T(lmC);
     hud_init(cam_get_viewport_layout());
+    LM_T(lmD);
     init_particle_buffers(4, 4, 110, 48, 32, 0);
     ainode_update();
     osSetTime(0);
     mempool_free_timer(2);
+#ifdef __3DS__
+    {
+        LM_T(lmE);
+        p3ds_tirones_log("  carga menu %d: inicio=%.0f nivel=%.0f hud=%.0f resto=%.0f ms",
+                         (int)levelId, LM_MS(lmA, lmB), LM_MS(lmB, lmC),
+                         LM_MS(lmC, lmD), LM_MS(lmD, lmE));
+    }
+#endif
 }
 
 /**
@@ -3447,7 +3506,16 @@ void load_level_for_menu(s32 levelId, s32 numberOfPlayers, s32 cutsceneId) {
     Vehicle vehicleId;
 
     if (!gIsLoading) {
+#ifdef __3DS__
+        LM_T(luA);
         unload_level_menu();
+        {
+            LM_T(luB);
+            p3ds_tirones_log("  descarga menu: %.0f ms", LM_MS(luA, luB));
+        }
+#else
+        unload_level_menu();
+#endif
         if (bgload_active() == FALSE) {
             gCurrDisplayList = gDisplayLists[gSPTaskNum];
             gDPFullSync(gCurrDisplayList++);

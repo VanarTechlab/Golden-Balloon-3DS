@@ -35,9 +35,9 @@ AccessControlInfo:
   # 3DS vieja: 64 MB (igual que con el Homebrew Launcher)
   SystemMode              : 64MB
   IdealProcessor          : 0
-  AffinityMask            : 1
+  AffinityMask            : 3   # nucleos 0 y 1 (Old 3DS: hilo de sonido en el 1; leccion de Hellspawn 3DS)
   Priority                : 16
-  MaxCpu                  : 0x9E
+  MaxCpu                  : 0xD0   # hasta 80 % del nucleo 1 (0x9E = solo 30 %)
   DisableDebug            : false
   EnableForceDebug        : false
   CanWriteSharedPage      : true

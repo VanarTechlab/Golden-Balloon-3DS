@@ -42,10 +42,22 @@ extern unsigned g_dkr3dsOutputRate; /* platform/audi_port_dkr.c */
 #define MAX_RSP_CMDS            4096   /* max number of commands in any command list.   */
                                        /* Mainly dependent on sequences used            */
 
+#ifdef __3DS__
+/* 07/12 (chasquidos en Old 3DS): a pocos fps cada bloque de sonido es más largo
+ * (hasta 1792 muestras) y cada voz necesita más trozos de muestras por bloque.
+ * Con 50 se agotaban ("No audio DMA buffers left") y la voz leía muestras de
+ * otro trozo = clic. 128 x 1 KB del montón de sonido (que en el port es 4x). */
+#define NUM_DMA_BUFFERS         128
+#else
 #define NUM_DMA_BUFFERS         50     /* max number of dma buffers needed.             */
+#endif
                                        /* Mainly dependent on sequences and sfx's       */
 
+#ifdef __3DS__
+#define NUM_DMA_MESSAGES        128    /* = NUM_DMA_BUFFERS (una por trozo nuevo) */
+#else
 #define NUM_DMA_MESSAGES        50     /* The maximum number of DMAs any one frame can  */
+#endif
                                        /* have.                                         */
 
 #define FRAME_LAG               1      /* The number of frames to keep a dma buffer.    */

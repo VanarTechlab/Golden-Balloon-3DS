@@ -564,9 +564,17 @@ s32 level_is_race(void) {
  * Sets weather, fog and active cutscenes where applicable.
  * Official Name: levelInit
  */
+#ifdef __3DS__
+extern unsigned long long svcGetSystemTick(void);
+extern void p3ds_tirones_log(const char *fmt, ...);
+static unsigned long long s_llT0; /* 08/12: medidor de carga (Old) */
+#endif
 void level_load(s32 levelId, s32 numberOfPlayers, s32 entranceId, Vehicle vehicleId, s32 cutsceneId) {
     s8 *someAsset;
     s32 i;
+#ifdef __3DS__
+    s_llT0 = svcGetSystemTick();
+#endif
 #ifdef NATIVE_PORT
     /*
      * TEST HOOK -- MDKR_LOAD_TRACK=<levelId>[:<vehicle>] races a DIFFERENT track
@@ -989,8 +997,18 @@ void level_load(s32 levelId, s32 numberOfPlayers, s32 entranceId, Vehicle vehicl
         cutsceneId = CUTSCENE_ID_UNK_64;
     }
     cutscene_id_set(cutsceneId);
+#ifdef __3DS__
+    {
+        unsigned long long t1 = svcGetSystemTick();
+#endif
     init_track(gCurrentLevelHeader->geometry, gCurrentLevelHeader->skybox, numberOfPlayers, vehicleId, entranceId,
                gCurrentLevelHeader->collectables, gCurrentLevelHeader->unkBA);
+#ifdef __3DS__
+        p3ds_tirones_log("    nivel %d: antes de la pista=%.0f pista=%.0f ms", (int)levelId,
+                         (double)(t1 - s_llT0) / 268111.856,
+                         (double)(svcGetSystemTick() - t1) / 268111.856);
+    }
+#endif
     if (gCurrentLevelHeader->fogNear == 0 && gCurrentLevelHeader->fogFar == 0 && gCurrentLevelHeader->fogR == 0 &&
         gCurrentLevelHeader->fogG == 0 && gCurrentLevelHeader->fogB == 0) {
         for (var_s0 = 0; var_s0 < 4; var_s0++) {

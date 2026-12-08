@@ -32,6 +32,22 @@
 #include "thread3_main.h"
 
 #define MDKR_ROLLBACK_LAB_SLOTS MDKR_ROLLBACK_SNAPSHOT_SLOTS
+
+#if defined(__3DS__)
+/* 08/12: bloque libre más grande (para saber cuánta memoria queda/falta). */
+static void rollback_3ds_log_free(void) {
+    size_t lo = 0, hi = (size_t)64u << 20;
+    while (hi - lo > 65536u) {
+        size_t mid = lo + (hi - lo) / 2u;
+        void *t = malloc(mid);
+        if (t != NULL) { free(t); lo = mid; } else hi = mid;
+    }
+    fprintf(stderr, "[ROLLBACK] 3DS: bloque libre mayor ~%u KB\n",
+            (unsigned)(lo / 1024u));
+}
+#else
+static void rollback_3ds_log_free(void) { }
+#endif
 #define MDKR_ROLLBACK_LAB_MANIFEST UINT64_C(0x52424c4142563031)
 #define MDKR_ROLLBACK_LAB_RESIM_DEPTH 4u
 #ifndef MDKR_ROLLBACK_LAB_RESIM_TARGET_TICK
@@ -808,6 +824,7 @@ bool mdkr_rollback_game_runtime_level_ready(void) {
         failure_stage = "allocation-lifetime";
     }
     if (failure_stage != NULL) {
+        rollback_3ds_log_free();
         fprintf(stderr,
                 "[ROLLBACK] lab startup rejected at stage=%s ranges=%u "
                 "snapshot=%zu\n",
@@ -842,6 +859,7 @@ bool mdkr_rollback_game_runtime_level_ready(void) {
             network_input ? "online" : "lab", (int)level_id(),
             (int)leveltable_type(level_id()),
             (unsigned)(platform_source_field_hz() / 2));
+    rollback_3ds_log_free();
     fprintf(stderr,
             "[ROLLBACK] %s ready: ranges=%u snapshot=%zu bytes ring=%zu bytes "
             "target=%u epoch=%u\n",
@@ -1901,10 +1919,22 @@ bool mdkr_rollback_game_runtime_validate_boundary(unsigned update_rate) {
                 "[ROLLBACK] side-effect journal rejected the authored stream\n");
         return false;
     }
-    if (!mdkr_rollback_validate_live_allocations(
+#if defined(__3DS__)
+    /* 3DS (08/12): la red va por turnos y nunca rebobina (nm_take_dirty
+     * siempre false), así que la copia del estado de cada imagen no se usa.
+     * MEDIDO en 2DS: capture_avg 16 ms por imagen (New 4,7 ms), con ~2,2
+     * imágenes por dibujo = la carrera en red iba en cámara lenta. Solo se
+     * copia la imagen 1; las comprobaciones de memoria tampoco se repiten. */
+    const bool p3dsSkipCopy = sRollbackGameRuntime.network_input &&
+                              sRollbackGameRuntime.validated_boundaries >= 1u;
+#else
+    const bool p3dsSkipCopy = false;
+#endif
+    if (!p3dsSkipCopy &&
+        (!mdkr_rollback_validate_live_allocations(
             &sRollbackGameRuntime.registry) ||
         !mdkr_rollback_game_authority_validate_dynamic_coverage(
-            &sRollbackGameRuntime.registry)) {
+            &sRollbackGameRuntime.registry))) {
         fprintf(stderr,
                 "[ROLLBACK] registered authority allocation lifetime or "
                 "coverage changed after freeze\n");
@@ -1915,7 +1945,8 @@ bool mdkr_rollback_game_runtime_validate_boundary(unsigned update_rate) {
         return false;
     }
     tick = (uint32_t)(sRollbackGameRuntime.validated_boundaries + 1u);
-    if (!mdkr_rollback_ring_capture(&sRollbackGameRuntime.ring, tick)) {
+    if (!p3dsSkipCopy &&
+        !mdkr_rollback_ring_capture(&sRollbackGameRuntime.ring, tick)) {
         fprintf(stderr,
                 "[ROLLBACK] boundary snapshot capture failed tick=%u\n",
                 (unsigned)tick);

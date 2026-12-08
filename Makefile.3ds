@@ -28,7 +28,7 @@ LOGS ?= 0
 CTRU    := $(DEVKITPRO)/libctru
 
 APP_TITLE       := Golden Balloon 3DS
-APP_VERSION     := 0.90
+APP_VERSION     := 0.9.5
 APP_DESCRIPTION := Port de Diddy Kong Racing de PC a 3DS
 APP_AUTHOR      := Vanar
 APP_ICON        := $(CTRU)/default_icon.png
@@ -179,7 +179,7 @@ cia: $(TARGET).cia
 
 $(TARGET).cia: $(BUILD)/$(TARGET).elf $(BUILD)/cia_icon.smdh $(BUILD)/cia_banner.bnr $(CIA_DIR)/golden_balloon.rsf
 	@echo "==> $@"
-	@$(MAKEROM) -f cia -major 0 -minor 9 -micro 0 -o $@ -elf $(BUILD)/$(TARGET).elf -rsf $(CIA_DIR)/golden_balloon.rsf \
+	@$(MAKEROM) -f cia -major 0 -minor 9 -micro 5 -o $@ -elf $(BUILD)/$(TARGET).elf -rsf $(CIA_DIR)/golden_balloon.rsf \
 	    -target t -exefslogo -icon $(BUILD)/cia_icon.smdh -banner $(BUILD)/cia_banner.bnr \
 	    -DAPP_TITLE="$(CIA_TITLE)" -DAPP_PRODUCT_CODE="$(CIA_CODE)" -DAPP_UNIQUE_ID="$(CIA_ID)"
 

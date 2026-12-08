@@ -164,4 +164,5 @@ PLATFORM_SRCS := \
     platform/3ds/platform_3ds.c \
     platform/3ds/stubs_3ds.c \
     platform/3ds/sdl_shim_3ds.c \
-    platform/3ds/audio_thread_3ds.c
+    platform/3ds/audio_thread_3ds.c \
+    platform/3ds/render_thread_3ds.c

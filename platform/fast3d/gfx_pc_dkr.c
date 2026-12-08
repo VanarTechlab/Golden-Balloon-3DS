@@ -3267,7 +3267,22 @@ static bool dkr_texpack_reask(const struct DkrTexCacheEntry *entry,
 
 /* Bind the render tile's texture to a sampler unit; import+cache on miss.
  * Returns the uploaded dimensions (for UV normalization). */
+#if defined(__3DS__)
+/* medidor "bind:" (08/12): clave / búsqueda / después (sin envíos a la GPU) */
+extern uint64_t svcGetSystemTick(void);
+extern uint64_t g_d3TkFlush;
+uint64_t g_d3BindKeyTk, g_d3BindLookTk, g_d3BindAfterTk;
+static uint64_t s_d3bT, s_d3bF;
+#define D3B_MARK(acc) do { uint64_t n_ = svcGetSystemTick(), f_ = g_d3TkFlush; \
+    (acc) += (n_ - s_d3bT) - (f_ - s_d3bF); s_d3bT = n_; s_d3bF = f_; } while (0)
+/* 2.ª entrada del índice rápido: dos texturas que caen en la misma casilla
+ * (p. ej. animadas en búferes alternos) ya no obligan a recorrer las 1024. */
+static int16_t dkr_texcache_accel2[4096];
+#endif
 static bool dkr_bind_tile_raw(int unit, uint8_t td, bool cutout, uint32_t *w, uint32_t *h) {
+#if defined(__3DS__)
+    s_d3bT = svcGetSystemTick(); s_d3bF = g_d3TkFlush;
+#endif
     if (td >= 8) return false;
     uint32_t tmem = rdp.tile[td].tmem < 512 ? rdp.tile[td].tmem : 0;
     const uint8_t *addr = rdp.loaded_texture[tmem].addr;
@@ -3314,6 +3329,9 @@ static bool dkr_bind_tile_raw(int unit, uint8_t td, bool cutout, uint32_t *w, ui
     };
 
     int hit = -1;
+#if defined(__3DS__)
+    D3B_MARK(g_d3BindKeyTk);
+#endif
     /*
      * Índice rápido (port de 3DS): recorrer las 1024 entradas en cada uso de
      * textura costaba ~39 us por búsqueda en la consola (medido). Se prueba
@@ -3343,6 +3361,39 @@ static bool dkr_bind_tile_raw(int unit, uint8_t td, bool cutout, uint32_t *w, ui
             hit = guess;
         }
     }
+#if defined(__3DS__)
+    if (hit < 0) {
+        const int g2 = dkr_texcache_accel2[accel_h & 4095u] - 1;
+        if (g2 >= 0 && g2 < DKR_TEXCACHE_SIZE && tex_cache[g2].valid &&
+            dkr_texcache_key_equal(&tex_cache[g2].key, &key)) {
+            hit = g2;
+        }
+    }
+    {   /* medidor "texm" (07/12): acierto rápido / búsqueda completa / nueva */
+        extern uint64_t svcGetSystemTick(void);
+        extern uint32_t g_d3BindAccel, g_d3BindScan, g_d3BindNew;
+        extern uint64_t g_d3BindScanTk;
+        if (hit >= 0) g_d3BindAccel++;
+        else {
+            const uint64_t ts = svcGetSystemTick();
+            for (int i = 0; i < DKR_TEXCACHE_SIZE; i++) {
+                if (tex_cache[i].valid &&
+                    dkr_texcache_key_equal(&tex_cache[i].key, &key)) {
+                    hit = i; break;
+                }
+            }
+            if (hit >= 0) {
+                /* la que estaba en la casilla pasa a la 2.ª entrada */
+                dkr_texcache_accel2[accel_h & 4095u] = dkr_texcache_accel[accel_h];
+                dkr_texcache_accel[accel_h] = (int16_t)(hit + 1);
+                g_d3BindScan++;
+            }
+            else g_d3BindNew++;
+            g_d3BindScanTk += svcGetSystemTick() - ts;
+        }
+    }
+    D3B_MARK(g_d3BindLookTk);
+#else
     if (hit < 0) {
         for (int i = 0; i < DKR_TEXCACHE_SIZE; i++) {
             if (tex_cache[i].valid &&
@@ -3352,6 +3403,7 @@ static bool dkr_bind_tile_raw(int unit, uint8_t td, bool cutout, uint32_t *w, ui
         }
         if (hit >= 0) dkr_texcache_accel[accel_h] = (int16_t)(hit + 1);
     }
+#endif
     const bool verify = dkr_texcache_verify_on();
     const uint32_t now_hash =
         verify ? dkr_src_hash(addr, source_size_bytes) : 0;
@@ -3531,10 +3583,18 @@ static bool dkr_bind_tile_raw(int unit, uint8_t td, bool cutout, uint32_t *w, ui
             s_texpack.unbudgeted++;
         }
         const uint64_t budget_start = budgeted ? dkr_texpack_clock_ns() : 0u;
+#if defined(__3DS__)
+        extern uint64_t svcGetSystemTick(void);
+        const uint64_t d3_up0 = svcGetSystemTick();
+#endif
         const bool uploaded =
             over_used ? gfx_rapi->upload_texture(over.rgba, over.width,
                                                  over.height)
                       : dkr_upload_tile_texture(td, cutout, &uw, &uh, &derived);
+#if defined(__3DS__)
+        {   extern uint64_t g_d3BindUpTk; extern uint32_t g_d3BindUps;
+            g_d3BindUpTk += svcGetSystemTick() - d3_up0; g_d3BindUps++; }
+#endif
         if (budgeted) {
             const uint64_t budget_end = dkr_texpack_clock_ns();
             gfx_texpack_budget_spend(&s_texpack_budget,
@@ -3795,6 +3855,12 @@ int g_d3Fog = 0; /* apagada por defecto (25/11: túnel de Star City sin niebla) 
 extern void gfx_citro3d_set_fog(int on, uint32_t rgb, int16_t mul, int16_t off);
 int g_d3Direct = 1;
 int g_d3FastTri = 1;  /* camino rápido de triángulos (Y + tocar en modo técnico) */
+/* 07/12 (Old 3DS): no dibujar triángulos del escenario/objetos (espacio de
+ * mundo) que en pantalla miden menos de N píxeles de área: casi nunca tapan
+ * el centro de un píxel. L + R + tocar en modo técnico: 0 no / 1 < 0,5 px /
+ * 2 < 1 px / 3 < 2 px. Medidor: "chicos=" (triángulos quitados por imagen). */
+int g_d3TinyCull = 0;
+uint32_t g_d3TinyCulled;
 int g_d3FarClamp = 1; /* aplastar lo más allá del plano lejano (X + tocar) */
 static D3Lot s_d3Key;   /* descriptor del lote pendiente (sin valores de SHADE) */
 static D3Lot s_d3Draw;  /* lo que se envía (con los SHADE del primer vértice) */
@@ -4099,6 +4165,9 @@ static void dkr_sp_polygon_raw(const Triangle *tris, int num_tris, bool tex_enab
  * g_d3TexGen cambia cada vez que se rellena un hueco de la caché.
  */
 uint32_t g_d3TexGen;
+/* medidor "texm" (07/12): enlaces de textura por imagen */
+uint32_t g_d3BindMemo, g_d3BindAccel, g_d3BindScan, g_d3BindNew, g_d3BindUps;
+uint64_t g_d3BindScanTk, g_d3BindUpTk;
 typedef struct {
     bool valid;
     uint8_t td;
@@ -4109,9 +4178,23 @@ typedef struct {
     uint8_t loaded[sizeof(rdp.loaded_texture[0])];
 } D3BindMemo;
 static D3BindMemo s_d3Bind[2];
+/* Tabla de enlaces recordados (08/12). L + Abajo + tocar la apaga/enciende. */
+int g_d3BindTable = 0;   /* MEDIDO 2DS: sin ganancia clara (tex 7,6 vs 7,9 ms); apagada */
+uint32_t g_d3BindTabHit;
+#define D3_BIND_TAB 512
+typedef struct {
+    bool used;
+    uint8_t unit;
+    bool linear, lod0;
+    uint8_t cms, cmt;
+    uint32_t tex_id, w, h;
+    D3BindMemo k;
+} D3BindEntry;
+static D3BindEntry s_d3BindTab[D3_BIND_TAB];
 static bool dkr_bind_tile_raw_memo(int unit, uint8_t td, bool cutout, uint32_t *w, uint32_t *h) {
     D3BindMemo k;
     uint32_t tmem;
+    s_d3bT = svcGetSystemTick(); s_d3bF = g_d3TkFlush;   /* medidor "bind" */
     if (unit < 0 || unit > 1 || td >= 8) return dkr_bind_tile_raw(unit, td, cutout, w, h);
     memset(&k, 0, sizeof(k));
     tmem = rdp.tile[td].tmem < 512 ? rdp.tile[td].tmem : 0;
@@ -4133,11 +4216,93 @@ static bool dkr_bind_tile_raw_memo(int unit, uint8_t td, bool cutout, uint32_t *
             k.tex_id = m->tex_id; k.w = m->w; k.h = m->h;
             if (memcmp(&k, m, sizeof(k)) == 0) {
                 *w = m->w; *h = m->h;
+                g_d3BindMemo++;
                 return true;
             }
         }
     }
+    /* 08/12: tabla de enlaces recordados (no solo el último por unidad).
+     * MEDIDO en la 2DS: solo ~37 de ~210 enlaces por imagen acertaban la
+     * memoria de 1 entrada; el resto hacía el enlace completo (~34 us). Con
+     * la misma clave (tile, textura cargada, paleta, modo, generación de la
+     * caché) el resultado es el mismo: textura, tamaño y muestreo. */
+    if (g_d3BindTable) {
+        uint32_t hsh = 2166136261u;
+        const uint8_t *kb = (const uint8_t *)&k;
+        size_t i;
+        D3BindEntry *e;
+        k.tex_id = 0; k.w = 0; k.h = 0;
+        for (i = 0; i < sizeof(k); i += 4) {
+            uint32_t v;
+            memcpy(&v, kb + i, (sizeof(k) - i) >= 4 ? 4 : (sizeof(k) - i));
+            hsh = (hsh ^ v) * 16777619u;
+        }
+        hsh ^= (uint32_t)unit * 0x9E3779B9u;
+        e = &s_d3BindTab[(hsh ^ (hsh >> 13)) & (D3_BIND_TAB - 1)];
+        if (e->used && e->unit == unit && memcmp(&e->k, &k, sizeof(k)) == 0) {
+            if (rendering_state.bound_texture_id[unit] != e->tex_id) {
+                if (buf_vbo_num_tris > 0) gfx_flush(); /* cambia la textura: cerrar el lote */
+                gfx_rapi->select_texture(unit, e->tex_id);
+                if (rendering_state.bound_texture_linear[unit] != e->linear ||
+                    rendering_state.bound_texture_cms[unit] != e->cms ||
+                    rendering_state.bound_texture_cmt[unit] != e->cmt ||
+                    rendering_state.bound_texture_lod0[unit] != e->lod0 || 1) {
+                    /* textura nueva enlazada: su muestreo se vuelve a poner
+                     * siempre (igual que el enlace completo) */
+                    g_gfxSamplerLod0Only = e->lod0 ? 1 : 0;
+                    gfx_rapi->set_sampler_parameters(unit, e->linear, e->cms, e->cmt);
+                    g_gfxSamplerLod0Only = 0;
+                }
+            } else if (rendering_state.bound_texture_linear[unit] != e->linear ||
+                       rendering_state.bound_texture_cms[unit] != e->cms ||
+                       rendering_state.bound_texture_cmt[unit] != e->cmt ||
+                       rendering_state.bound_texture_lod0[unit] != e->lod0) {
+                if (buf_vbo_num_tris > 0) gfx_flush(); /* cambia el muestreo: cerrar el lote */
+                g_gfxSamplerLod0Only = e->lod0 ? 1 : 0;
+                gfx_rapi->set_sampler_parameters(unit, e->linear, e->cms, e->cmt);
+                g_gfxSamplerLod0Only = 0;
+            }
+            rendering_state.bound_texture_linear[unit] = e->linear;
+            rendering_state.bound_texture_cms[unit] = e->cms;
+            rendering_state.bound_texture_cmt[unit] = e->cmt;
+            rendering_state.bound_texture_lod0[unit] = e->lod0;
+            rendering_state.bound_texture_id[unit] = e->tex_id;
+            *w = e->w; *h = e->h;
+            /* también vale como memoria de 1 entrada */
+            k.tex_id = e->tex_id; k.w = e->w; k.h = e->h;
+            s_d3Bind[unit] = k;
+            g_d3BindTabHit++;
+            D3B_MARK(g_d3BindAfterTk);
+            return true;
+        }
+        {
+            bool r = dkr_bind_tile_raw(unit, td, cutout, w, h);
+            D3B_MARK(g_d3BindAfterTk);
+            if (r) {
+                k.gen = g_d3TexGen;
+                /* si el enlace rellenó un hueco, cambió la generación: la
+                 * clave con la generación nueva no es la buscada; se guarda
+                 * igual (la próxima búsqueda la encontrará con esa gen). */
+                k.tex_id = 0; k.w = 0; k.h = 0;
+                e->used = true;
+                e->unit = (uint8_t)unit;
+                e->k = k;
+                e->tex_id = rendering_state.bound_texture_id[unit];
+                e->w = *w; e->h = *h;
+                e->linear = rendering_state.bound_texture_linear[unit];
+                e->cms = rendering_state.bound_texture_cms[unit];
+                e->cmt = rendering_state.bound_texture_cmt[unit];
+                e->lod0 = rendering_state.bound_texture_lod0[unit];
+                k.tex_id = e->tex_id; k.w = *w; k.h = *h;
+                s_d3Bind[unit] = k;
+            } else {
+                s_d3Bind[unit].valid = false;
+            }
+            return r;
+        }
+    }
     bool r = dkr_bind_tile_raw(unit, td, cutout, w, h);
+    D3B_MARK(g_d3BindAfterTk);
     if (r) {
         k.gen = g_d3TexGen; /* el enlace pudo rellenar un hueco */
         k.tex_id = rendering_state.bound_texture_id[unit];
@@ -4309,16 +4474,41 @@ static void d3_lot_after_setup(void) {
         s_d3ShadeFilled = false;
     }
 }
+/* medidor "prep:" (08/12): dónde se va la preparación de cada lote, SIN
+ * contar los envíos a la GPU (vac): A = modos/destino, B = combinador y
+ * shader, C = texturas, D = resto (profundidad, viewport, mezcla...),
+ * E = comparar/abrir lote. */
+uint64_t g_d3PrepA, g_d3PrepB, g_d3PrepC, g_d3PrepD, g_d3PrepE;
+static uint64_t s_d3pT, s_d3pF;
+static uint64_t s_d3pSum;
+static void D3P_BEGIN(void) { s_d3pT = svcGetSystemTick(); s_d3pF = g_d3TkFlush; s_d3pSum = 0; }
+#define D3P_MARK(acc) do { uint64_t n_ = svcGetSystemTick(), f_ = g_d3TkFlush; \
+    uint64_t d_ = (n_ - s_d3pT) - (f_ - s_d3pF); (acc) += d_; s_d3pSum += d_; \
+    s_d3pT = n_; s_d3pF = f_; } while (0)
 static bool dkr_setup_draw_state(bool poly_tex_enabled) {
     uint64_t t0 = svcGetSystemTick();
+    uint64_t f0 = g_d3TkFlush;
     bool r = dkr_setup_draw_state_raw(poly_tex_enabled);
-    if (r) d3_lot_after_setup();
+    {   /* D = total de _raw menos vaciados menos A+B+C */
+        uint64_t t1 = svcGetSystemTick();
+        uint64_t tot = (t1 - t0) - (g_d3TkFlush - f0);
+        if (tot > s_d3pSum) g_d3PrepD += tot - s_d3pSum;
+        s_d3pSum = 0;
+        if (r) {
+            uint64_t f1 = g_d3TkFlush;
+            d3_lot_after_setup();
+            g_d3PrepE += (svcGetSystemTick() - t1) - (g_d3TkFlush - f1);
+        }
+    }
     g_d3TkSetup += svcGetSystemTick() - t0;
     return r;
 }
 static bool dkr_setup_draw_state_raw(bool poly_tex_enabled) {
 #else
 static bool dkr_setup_draw_state(bool poly_tex_enabled) {
+#endif
+#if defined(__3DS__)
+    D3P_BEGIN();
 #endif
     /*
      * A draw-space matrix is decoded before its first primitive. That gives us
@@ -4395,6 +4585,7 @@ static bool dkr_setup_draw_state(bool poly_tex_enabled) {
         use_fog, dkr_rdp_gradient_legacy_enabled());
 
 #if defined(__3DS__)
+    D3P_MARK(g_d3PrepA);
     /* Port de 3DS: lotes seguidos suelen usar el mismo combinador; si no
      * cambió, no se busca en la lista ni se vuelven a decodificar sus
      * características (cur.feat ya es la de este combinador). */
@@ -4445,6 +4636,9 @@ static bool dkr_setup_draw_state(bool poly_tex_enabled) {
         rendering_state.shader_program = comb->prg;
     }
 
+#if defined(__3DS__)
+    D3P_MARK(g_d3PrepB);
+#endif
     /* Textures — bind whichever units the shader samples. */
     bool bind_ok[2] = { true, true };
     for (int i = 0; i < 2; i++) {
@@ -4473,6 +4667,9 @@ static bool dkr_setup_draw_state(bool poly_tex_enabled) {
             }
         }
     }
+#if defined(__3DS__)
+    D3P_MARK(g_d3PrepC);
+#endif
     if (dkr_trace_this_frame) {
         DTRACE("  setup: cc_id=%016llx opt=%03x shader_id0=%016llx numin=%d useTex=%d "
                "usedTex[%d,%d] bindOK[%d,%d] texWH0=%ux%u tileBase=%d",
@@ -5510,6 +5707,19 @@ static void dkr_sp_polygon_raw(const Triangle *tris, int num_tris, bool tex_enab
                                 pc->x * (pa->y * pb->w - pb->y * pa->w);
                     if (det < 0.0f) {
                         culled++;
+                        continue;
+                    }
+                }
+                if (g_d3TinyCull && rsp.draw_space == G_MTX_DKR_SPACE_WORLD) {
+                    /* Área en píxeles = 0,5*|det|/(wa*wb*wc) * (200*120)
+                     * (la pantalla de arriba: 400x240, NDC -1..1). */
+                    static const float k_px[4] = {0.0f, 0.5f / 12000.0f, 1.0f / 12000.0f, 2.0f / 12000.0f};
+                    float det2 = pa->x * (pb->y * pc->w - pc->y * pb->w) +
+                                 pb->x * (pc->y * pa->w - pa->y * pc->w) +
+                                 pc->x * (pa->y * pb->w - pb->y * pa->w);
+                    if (det2 < 0.0f) det2 = -det2;
+                    if (det2 < k_px[g_d3TinyCull & 3] * (pa->w * pb->w * pc->w)) {
+                        g_d3TinyCulled++;
                         continue;
                     }
                 }

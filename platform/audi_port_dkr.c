@@ -1176,6 +1176,11 @@ void dkr_audio_advance_fields(unsigned fields, bool rebase) {
         &s_serviceClock, fields, rebase);
 }
 
+/* 3DS, paso variable: cuántos bloques de sonido quedan por hacer. */
+unsigned dkr_audio_service_pending(void) {
+    return (unsigned)mdkr_audio_service_clock_pending(&s_serviceClock);
+}
+
 /* Un bloque de sonido (lo que antes hacía dkr_audio_service_tick después de
  * decidir que tocaba). En 3DS puede correr en el hilo de sonido de otro
  * núcleo (platform/3ds/audio_thread_3ds.c). */
@@ -1204,7 +1209,15 @@ void dkr_audio_service_tick(void) {
 #ifdef __3DS__
     /* Sonido en otro núcleo, salvo en carrera en red (allí el sonido debe ir
      * al paso exacto del juego en las dos consolas). */
-    if (!g_p3dsNetMatch && p3ds_audthr_start(dkr_audio_synth_quantum)) {
+    extern int g_p3dsAudThrUse, g_p3dsNetAudThr;
+    /* 08/12: en red, en la Old, también en el hilo si g_p3dsNetAudThr (la
+     * lógica espera al hilo en nm_drain antes de cada imagen). */
+    if ((!g_p3dsNetMatch || g_p3dsNetAudThr > 0) && g_p3dsAudThrUse &&
+        p3ds_audthr_start(dkr_audio_synth_quantum)) {
+        if (g_p3dsNetMatch) {
+            extern void p3ds_audthr_net_pct(int pct);
+            p3ds_audthr_net_pct(g_p3dsNetAudThr);
+        }
         p3ds_audthr_post();
         return;
     }
@@ -1393,5 +1406,29 @@ unsigned dkr_audio_out_3ds_underruns(void) {
     if (!s_devOpen) return 0u;
     mdkr_audio_ring_stats(&s_ring, &ring);
     return (unsigned)ring.underruns;
+}
+/* Chasquidos (07/12): desbordes (se tiró sonido viejo porque llegó demasiado),
+ * ocultaciones (huecos rellenados) y frames tirados, acumulados. */
+void dkr_audio_out_3ds_extra(unsigned *ovf, unsigned *conc, unsigned *evicted) {
+    MdkrAudioRingStats ring;
+    *ovf = *conc = *evicted = 0u;
+    if (!s_devOpen) return;
+    mdkr_audio_ring_stats(&s_ring, &ring);
+    *ovf = (unsigned)ring.overflows;
+    *conc = (unsigned)ring.concealments;
+    *evicted = (unsigned)ring.evicted_frames;
+}
+/* Chasquidos (07/12, 2ª parte): bloques calculados pero NO enviados al
+ * altavoz (cola llena: se tiran enteros, salen en sonido.wav pero no se oyen),
+ * saltos del lector y el mínimo de muestras que quedaron en la cola. */
+void dkr_audio_out_3ds_extra2(unsigned *dropped, unsigned *skips, unsigned *minfill,
+                              unsigned *fill) {
+    MdkrAudioRingStats ring;
+    *dropped = s_droppedBuffers; *skips = *minfill = *fill = 0u;
+    if (!s_devOpen) return;
+    mdkr_audio_ring_stats(&s_ring, &ring);
+    *skips = (unsigned)ring.overflow_skips;
+    *minfill = (unsigned)ring.min_fill_frames;
+    *fill = (unsigned)mdkr_audio_ring_fill(&s_ring);
 }
 #endif

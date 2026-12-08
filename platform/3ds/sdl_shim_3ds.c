@@ -147,7 +147,12 @@ void SDL_WaitThread(SDL_Thread *t, int *status) {
 }
 
 /* ---- Audio: NDSP ------------------------------------------------------- */
-#define SHIM_AUDIO_BUFS 4
+/* 07/12: 4 -> 8 búferes de 256 muestras (46 -> 93 ms en el DSP). Chasquidos en
+ * la Old 3DS: si el hilo de NDSP no llega a tiempo, el DSP se queda sin nada
+ * que tocar (hueco = "clic") sin que el búfer del port lo note. */
+#define SHIM_AUDIO_BUFS 8
+unsigned g_p3dsNdspEmpty;   /* veces que el DSP se quedó con TODOS los búferes vacíos */
+unsigned g_p3dsNdspLow;     /* veces que le quedaba 1 solo búfer */
 
 static bool              s_ndspReady   = false;
 static bool              s_audioPaused = true;
@@ -174,7 +179,13 @@ static void shim_fill(ndspWaveBuf *wb) {
 static void shim_ndsp_callback(void *unused) {
     int i;
     (void)unused;
+    int done = 0;
     if (!s_ndspReady) return;
+    for (i = 0; i < SHIM_AUDIO_BUFS; i++) {
+        if (s_waveBuf[i].status == NDSP_WBUF_DONE) done++;
+    }
+    if (done == SHIM_AUDIO_BUFS) g_p3dsNdspEmpty++;
+    else if (done == SHIM_AUDIO_BUFS - 1) g_p3dsNdspLow++;
     for (i = 0; i < SHIM_AUDIO_BUFS; i++) {
         if (s_waveBuf[i].status == NDSP_WBUF_DONE) {
             shim_fill(&s_waveBuf[i]);

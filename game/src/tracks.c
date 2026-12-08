@@ -45,6 +45,7 @@
 #include "structs.h"
 #include "textures_sprites.h"
 #include "thread3_main.h"
+extern s32 gGameMode; /* 08/12: distancia reducida de la Old solo en carrera */
 #include "types.h"
 #include "video.h"
 #include "waves.h"
@@ -1157,7 +1158,15 @@ void init_track(u32 geometry, u32 skybox, s32 numberOfPlayers, Vehicle vehicle, 
         D_8011B0F8 = TRUE;
     }
 
+#ifdef __3DS__
+    extern unsigned long long svcGetSystemTick(void);
+    extern void p3ds_tirones_log(const char *fmt, ...);
+    unsigned long long itA = svcGetSystemTick(), itB, itC, itD, itE;
+#endif
     generate_track(geometry);
+#ifdef __3DS__
+    itB = svcGetSystemTick();
+#endif
 
     gWaveBlockCount = 0;
 
@@ -1186,10 +1195,19 @@ void init_track(u32 geometry, u32 skybox, s32 numberOfPlayers, Vehicle vehicle, 
     gTrackTexAnimOffset = 0;
     gTrackTexAnimFlags = RENDER_TEX_ANIM;
     path_enable();
+#ifdef __3DS__
+    itC = svcGetSystemTick();
+#endif
     track_spawn_objects(arg6, 0);
     track_spawn_objects(collectables, 1);
+#ifdef __3DS__
+    itD = svcGetSystemTick();
+#endif
     gScenePlayerViewports = numberOfPlayers;
     track_setup_racers(vehicle, entranceId, numberOfPlayers);
+#ifdef __3DS__
+    itE = svcGetSystemTick();
+#endif
     racerfx_alloc(72, 64);
 
     if (geometry == 0 && entranceId == 0) {
@@ -1225,6 +1243,12 @@ void init_track(u32 geometry, u32 skybox, s32 numberOfPlayers, Vehicle vehicle, 
         gVoidColourB = gCurrentLevelHeader2->voidColour.blue;
         void_init(numberOfPlayers + 1);
     }
+#ifdef __3DS__
+    p3ds_tirones_log("      pista: geometria=%.0f olas/cielo=%.0f objetos=%.0f corredores=%.0f sombras/fin=%.0f ms",
+                     (double)(itB - itA) / 268111.856, (double)(itC - itB) / 268111.856,
+                     (double)(itD - itC) / 268111.856, (double)(itE - itD) / 268111.856,
+                     (double)(svcGetSystemTick() - itE) / 268111.856);
+#endif
 }
 
 /**
@@ -4124,6 +4148,9 @@ static s32 scene_wide_draw_route(Object *obj, MdkrViewportRoutePass pass,
      * (check_if_in_draw_range_impl's OBJ_FLAGS_PARTICLE guard), so there is no
      * threshold here for the setting to widen. */
     if (obj == NULL || mdkr_enh_draw_distance_scale() == 1.0f ||
+#ifdef __3DS__
+        gGameMode != GAMEMODE_INGAME || /* 08/12: distancia reducida solo en carrera */
+#endif
         (obj->trans.flags & OBJ_FLAGS_PARTICLE)) {
         goto tally;
     }
@@ -4206,9 +4233,14 @@ tally:
  * la caja del segmento. */
 extern int g_d3DrawLevel;
 static s32 d3_segment_too_far(s32 segmentIndex) {
-    static const f32 kSegDist[5] = {0.0f, 8000.0f, 6500.0f, 4500.0f, 3780.0f};
+    static const f32 kSegDist[5] = {0.0f, 8000.0f, 6500.0f, 4500.0f, 3600.0f}; /* 08/12: Old 3600 */
     LevelModelSegmentBoundingBox *bb;
     f32 cx, cy, cz, px, py, pz;
+    /* 08/12: solo en carrera (en el logo de Rare y los menús, nada lejano se
+     * quita: el logo desaparecía medio segundo en la Old). */
+    if (gGameMode != GAMEMODE_INGAME) {
+        return FALSE;
+    }
     if (g_d3DrawLevel <= 0 || g_d3DrawLevel > 4 || gSceneActiveCamera == NULL ||
         segmentIndex < 0 || segmentIndex >= gCurrentLevelModel->numberOfSegments ||
         gCurrentLevelModel->numberOfSegments < 2) {

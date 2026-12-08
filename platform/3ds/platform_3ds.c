@@ -67,10 +67,16 @@ static void p3ds_sleep_ns(uint64_t ns) {
 static int s_exitRequested = 0;
 static int s_exitCode = 0;
 
+/* 08/12 (multijugador): en builds con LOGS=1 se apunta en
+ * sdmc:/3ds/dkr/errores.txt quién pidió salir (dirección de la llamada, se
+ * traduce con addr2line sobre el .elf) y con qué código. */
+void p3ds_errores_log(const char *fmt, ...);
 void platform_request_exit(int code) {
     if (!s_exitRequested) {
         s_exitRequested = 1;
         s_exitCode = code;
+        p3ds_errores_log("SALIDA pedida: codigo=%d desde=0x%08lX",
+                         code, (unsigned long)(uintptr_t)__builtin_return_address(0));
     }
 }
 int platform_exit_requested(void) { return s_exitRequested; }
@@ -147,8 +153,83 @@ extern int g_d3BatchLots; /* gfx_pc_dkr.c: juntar lotes de triángulos */
  * Lo leen platform/enh_draw_distance.c (objetos) y game/src/tracks.c
  * (segmentos del escenario). Cruceta abajo + tocar en modo técnico. */
 int g_d3DrawLevel = 0;
+float g_p3dsRacerLod = 1.0f;   /* Old: multiplicador de distancia para el detalle de los karts IA (L + A + tocar) */
+unsigned g_p3dsAudDmaOut, g_p3dsAudDmaMax;
+int g_p3dsAudSub = 0;          /* trozo máximo de sonido (0 = sin partir); main_3ds.c pone el de la Old */
+unsigned g_p3dsAudBlkMax;      /* bloque de sonido más largo pedido (medidor "blq") */   /* medidor "dmafalta"/"dmamax" (audiomgr.c) */
+unsigned g_p3dsLoopTicks, g_p3dsLoopElided;              /* medidor "juego" */
+unsigned long long g_p3dsModeTk, g_p3dsObjTk, g_p3dsSceneTk;
 static void p3ds_debug_touch(void) {
     if (!(hidKeysDown() & KEY_TOUCH)) return;
+    /* Combinaciones de dos botones primero (si no, gana el botón suelto). */
+    if ((hidKeysHeld() & (KEY_L | KEY_X)) == (KEY_L | KEY_X)) {
+        /* L + X + tocar: dibujo en el núcleo 1 SI/NO (solo Old 3DS). */
+        extern int g_p3dsRenderThr, p3ds_rthr_state;
+        g_p3dsRenderThr ^= 1;
+        printf("\n\x1b[33m== Dibujo en nucleo 1: %s ==\x1b[0m\n",
+               g_p3dsRenderThr ? (p3ds_rthr_state == 0 ? "SI (no se pudo: New 3DS o sin nucleo 1)" : "SI")
+                               : "NO (como antes)");
+        return;
+    }
+    if ((hidKeysHeld() & (KEY_L | KEY_A)) == (KEY_L | KEY_A)) {
+        /* L + A + tocar: detalle de los karts de la IA: x1 (original) /
+         * x1,5 / x2 / x3 (cambian antes a modelos más simples). */
+        extern float g_p3dsRacerLod;
+        g_p3dsRacerLod = g_p3dsRacerLod < 1.25f ? 1.5f : g_p3dsRacerLod < 1.75f ? 2.0f :
+                         g_p3dsRacerLod < 2.5f ? 3.0f : 1.0f;
+        printf("\n\x1b[33m== Detalle karts IA: x%.1f ==\x1b[0m\n", (double)g_p3dsRacerLod);
+        return;
+    }
+    if ((hidKeysHeld() & (KEY_L | KEY_DRIGHT)) == (KEY_L | KEY_DRIGHT)) {
+        /* L + Derecha + tocar: tope de 20 fps en la Old SI/NO. */
+        extern int g_p3dsCap20;
+        g_p3dsCap20 ^= 1;
+        printf("\n\x1b[33m== Tope 20 fps: %s ==\x1b[0m\n", g_p3dsCap20 ? "SI" : "NO");
+        return;
+    }
+    if ((hidKeysHeld() & (KEY_L | KEY_DDOWN)) == (KEY_L | KEY_DDOWN)) {
+        /* L + Abajo + tocar: tabla de enlaces de textura SI/NO. */
+        extern int g_d3BindTable;
+        g_d3BindTable ^= 1;
+        printf("\n\x1b[33m== Tabla de texturas: %s ==\x1b[0m\n", g_d3BindTable ? "SI" : "NO");
+        return;
+    }
+    if ((hidKeysHeld() & (KEY_L | KEY_DUP)) == (KEY_L | KEY_DUP)) {
+        /* L + Arriba + tocar: % del núcleo 1 para el juego 80/70/60/50. */
+        extern int p3ds_core1_set(int pct);
+        extern int p3ds_audthr_limit;
+        const int cur = p3ds_audthr_limit;
+        const int want = cur >= 80 ? 70 : cur >= 70 ? 60 : cur >= 60 ? 50 : 80;
+        printf("\n\x1b[33m== Nucleo 1 para el juego: %d %% ==\x1b[0m\n", p3ds_core1_set(want));
+        return;
+    }
+    if ((hidKeysHeld() & (KEY_L | KEY_B)) == (KEY_L | KEY_B)) {
+        /* L + B + tocar: trozo máximo de sonido 0 (sin partir) / 736 / 368. */
+        extern int g_p3dsAudSub;
+        g_p3dsAudSub = g_p3dsAudSub == 0 ? 736 : g_p3dsAudSub == 736 ? 368 : 0;
+        printf("\n\x1b[33m== Trozo de sonido: %d ==\x1b[0m\n", g_p3dsAudSub);
+        return;
+    }
+    if ((hidKeysHeld() & (KEY_L | KEY_DLEFT)) == (KEY_L | KEY_DLEFT)) {
+        /* L + Izquierda + tocar: sonido de la carrera en red en el hilo SI/NO.
+         * Se aplica al empezar la siguiente carrera en red. */
+        extern int g_p3dsNetAudThr;
+        g_p3dsNetAudThr = g_p3dsNetAudThr == 0 ? 20 : g_p3dsNetAudThr == 20 ? 30 :
+                          g_p3dsNetAudThr == 30 ? 40 : 0;
+        if (g_p3dsNetAudThr)
+            printf("\n\x1b[33m== Sonido en red: HILO, nucleo 1 al %d %% ==\x1b[0m\n", g_p3dsNetAudThr);
+        else
+            printf("\n\x1b[33m== Sonido en red: BUCLE, nucleo 1 al 10 %% (como antes) ==\x1b[0m\n");
+        return;
+    }
+    if ((hidKeysHeld() & (KEY_L | KEY_Y)) == (KEY_L | KEY_Y)) {
+        /* L + Y + tocar: paso variable (como la N64) SI/NO. */
+        extern int g_p3dsVarStep;
+        g_p3dsVarStep = g_p3dsVarStep > 0 ? 0 : 1;
+        printf("\n\x1b[33m== Paso variable: %s ==\x1b[0m\n",
+               g_p3dsVarStep ? "SI (1 paso por imagen, como N64)" : "NO (pasos fijos, como antes)");
+        return;
+    }
     if (hidKeysHeld() & KEY_DDOWN) {
         g_d3DrawLevel = (g_d3DrawLevel + 1) % 5;
         printf("\n\x1b[33m== Distancia: %s ==\x1b[0m\n",
@@ -156,7 +237,16 @@ static void p3ds_debug_touch(void) {
                g_d3DrawLevel == 1 ? "1 obj 75% / esc 8000" :
                g_d3DrawLevel == 2 ? "2 obj 65% / esc 6500" :
                g_d3DrawLevel == 3 ? "3 obj 50% / esc 4500" :
-                                    "4 obj 42% / esc 3780");
+                                    "4 obj 40% / esc 3600");
+        return;
+    }
+    if (hidKeysHeld() & KEY_DRIGHT) {
+        /* Derecha + tocar: sonido en otro núcleo SI/NO (comparar en Old). */
+        extern int g_p3dsAudThrUse;
+        g_p3dsAudThrUse = (g_p3dsAudThrUse + 1) % 3;
+        printf("\n\x1b[33m== Hilo sonido: %s ==\x1b[0m\n",
+               g_p3dsAudThrUse == 0 ? "0 NO (en el bucle)" :
+               g_p3dsAudThrUse == 1 ? "1 SI (como antes)" : "2 SI + diferido");
         return;
     }
     if (hidKeysHeld() & KEY_DLEFT) {
@@ -210,6 +300,15 @@ static void p3ds_debug_touch(void) {
                g_d3FarClamp ? "SI" : "NO");
         return;
     }
+    if ((hidKeysHeld() & (KEY_L | KEY_R)) == (KEY_L | KEY_R)) {
+        /* L + R + tocar: quitar triángulos muy pequeños (0/1/2/3). */
+        extern int g_d3TinyCull;
+        g_d3TinyCull = (g_d3TinyCull + 1) % 4;
+        printf("\n\x1b[33m== Triangulos chicos: %s ==\x1b[0m\n",
+               g_d3TinyCull == 0 ? "0 NO (todos)" : g_d3TinyCull == 1 ? "1 quitar < 0,5 px" :
+               g_d3TinyCull == 2 ? "2 quitar < 1 px" : "3 quitar < 2 px");
+        return;
+    }
     if (hidKeysHeld() & KEY_R) {
         /* R + tocar: activar/desactivar la escritura directa. */
         extern int g_d3Direct;
@@ -226,6 +325,10 @@ static void p3ds_debug_touch(void) {
         return;
     }
     g_c3dForceNearest ^= 1;
+    {   /* no tocar citro3d mientras el otro núcleo dibuja */
+        extern void p3ds_render_async_finish(void);
+        p3ds_render_async_finish();
+    }
     gfx_citro3d_debug_reapply();
     printf("\n\x1b[33m== Texturas: %s ==\x1b[0m\n",
            g_c3dForceNearest ? "NITIDAS" : "suavizadas (original)");
@@ -426,10 +529,44 @@ uint64_t platform_sim_field_count(void) { return s_simCumFields; }
 
 /* Sin bucle de presentación extra: estas rutas solo se usan con interpolación. */
 uint64_t platform_vi_present_pace_units(void) { return 0u; }
+/* 07/12 (Old 3DS): "paso variable", como la N64. Golden Balloon avanza el
+ * juego en pasos fijos de 2 campos (30/s) y, si la consola va lenta, hace
+ * varios pasos seguidos por imagen sin dibujar (MEDIDO 2DS: 2,3-2,8 pasos por
+ * imagen, 29-39 ms de lógica). La N64 hacía UN paso más largo (updateRate 2..6
+ * campos). Aquí se usa la ruta "oracle" de stubs_dkr.c: un solo paso por
+ * imagen con los campos que pasaron de verdad (2..6; más de 6 = el juego va
+ * más lento, como en la N64 por debajo de 10 fps). El sonido y el reloj
+ * avanzan con esos mismos campos. Nunca en red ni en New 3DS.
+ * L + Y + tocar en modo técnico lo cambia. */
+int g_p3dsVarStep = -1;            /* -1 = según consola (Old 1, New 0) */
+int g_p3dsCap20 = 1;               /* Old: tope de 20 fps (L + Derecha + tocar) */
+int g_p3dsVarStepLast;             /* campos del último paso (medidor) */
 int platform_oracle_update_fields(uint64_t tick, int *fields) {
+    extern int g_p3dsIsNew3DS, g_p3dsNetMatch;
+    int f;
     (void)tick;
     if (fields) *fields = 0;
-    return 0;
+    if (g_p3dsVarStep < 0) g_p3dsVarStep = g_p3dsIsNew3DS ? 0 : 1;
+    if (!g_p3dsVarStep || g_p3dsNetMatch || fields == NULL) return 0;
+    /* 08/12: tope de 20 fps en la Old (como la N64): cada paso dura al
+     * menos 3 campos (50 ms). Si la imagen salió antes, se espera aquí. Más
+     * estable que saltar entre 20 y 30. L + Derecha + tocar lo quita. */
+    if (g_p3dsCap20 && !g_p3dsIsNew3DS) {
+        static uint64_t s_lastStep;
+        const uint64_t now = platform_perf_monotonic_ns();
+        const uint64_t want = s_lastStep + 50000000ull - 1500000ull; /* 50 ms (margen 1,5 ms) */
+        if (s_lastStep != 0 && now < want && want - now < 60000000ull) {
+            p3ds_sleep_until(want);
+        }
+        s_lastStep = platform_perf_monotonic_ns();
+    }
+    f = platform_vi_pace_measure();   /* duerme hasta 2 campos si va sobrado */
+    if (g_p3dsCap20 && !g_p3dsIsNew3DS && f < 3) f = 3;
+    if (f < 2) f = 2;
+    if (f > 6) f = 6;
+    g_p3dsVarStepLast = f;
+    *fields = f;
+    return 1;
 }
 int platform_oracle_update_fields_finish(void) { return 1; }
 
@@ -535,10 +672,59 @@ static void p3ds_perf_report(void) {
          * por ir atrasado. */
         {
             extern int g_d3DrawLevel;
-            printf("\x1b[32m  aud2=%.1f nucleo=%d lim=%d ayuda=%u saltos=%u dist=%d\x1b[0m\n",
+            extern int g_p3dsAudThrUse;
+            extern uint64_t g_p3dsIntWaitTicks, g_p3dsDspTicks;
+            extern unsigned g_p3dsDeferOverflow, g_p3dsDeferMaxCmds;
+            extern int g_p3dsNetAudThr;
+            printf("\x1b[32m  aud2=%.1f esp=%.1f dsp=%.1f cmd=%u/%u hilo=%d%s nucleo=%d lim=%d ayuda=%u saltos=%u dist=%d\x1b[0m\n",
                    (double)g_dkr3dsTicksAudioCore * tickMs / frames,
-                   p3ds_audthr_core, p3ds_audthr_limit, g_p3dsAudThrHelped,
+                   (double)g_p3dsIntWaitTicks * tickMs / frames,
+                   (double)g_p3dsDspTicks * tickMs / frames,
+                   g_p3dsDeferMaxCmds, g_p3dsDeferOverflow, g_p3dsAudThrUse,
+                   g_p3dsNetAudThr ? "+red" : "", p3ds_audthr_core, p3ds_audthr_limit, g_p3dsAudThrHelped,
                    g_p3dsAudThrDropped, g_d3DrawLevel);
+        }
+        {   /* sonido (07/12, chasquidos): acumulados desde el arranque.
+             * ovf = veces que llegó demasiado sonido y se tiró (tir = muestras),
+             * ocu = huecos rellenados (cortes cortos que no cuentan en "cortes"). */
+            extern void dkr_audio_out_3ds_extra(unsigned *ovf, unsigned *conc, unsigned *evicted);
+            unsigned ovf, conc, ev;
+            dkr_audio_out_3ds_extra(&ovf, &conc, &ev);
+            extern unsigned g_p3dsNdspEmpty, g_p3dsNdspLow, g_p3dsAudDmaOut, g_p3dsAudDmaMax;
+            printf("\x1b[36m  sonido: ovf=%u ocu=%u dspvacio=%u dmafalta=%u blq=%u trozo=%d\x1b[0m\n",
+                   ovf, conc, g_p3dsNdspEmpty, g_p3dsAudDmaOut, g_p3dsAudBlkMax, g_p3dsAudSub);
+            g_p3dsAudBlkMax = 0;
+            {
+                extern void dkr_audio_out_3ds_extra2(unsigned *, unsigned *, unsigned *, unsigned *);
+                unsigned dr, sk, mf, fl;
+                dkr_audio_out_3ds_extra2(&dr, &sk, &mf, &fl);
+                printf("\x1b[36m  cola: tirados=%u saltos=%u minimo=%u ahora=%u\x1b[0m\n", dr, sk, mf, fl);
+            }
+            (void)ev; (void)g_p3dsNdspLow;
+        }
+        {   /* juego (07/12): pasadas del bucle por imagen dibujada (ticks),
+             * de ellas sin dibujo (sin=), ms de mode_game, obj_update y
+             * render_scene (armar la lista de dibujo) por imagen. */
+            extern unsigned g_p3dsLoopTicks, g_p3dsLoopElided;
+            extern unsigned long long g_p3dsModeTk, g_p3dsObjTk, g_p3dsSceneTk;
+            extern int g_p3dsVarStep, g_p3dsVarStepLast;
+            printf("\x1b[36m  juego: var=%d(%d) ticks=%.2f sin=%.2f modo=%.1f obj=%.1f esc=%.1f\x1b[0m\n",
+                   g_p3dsVarStep, g_p3dsVarStepLast,
+                   (double)g_p3dsLoopTicks / frames, (double)g_p3dsLoopElided / frames,
+                   (double)g_p3dsModeTk * tickMs / frames, (double)g_p3dsObjTk * tickMs / frames,
+                   (double)g_p3dsSceneTk * tickMs / frames);
+            g_p3dsLoopTicks = g_p3dsLoopElided = 0;
+            g_p3dsModeTk = g_p3dsObjTk = g_p3dsSceneTk = 0;
+        }
+        {   /* Dibujo en el núcleo 1: dibu = ms del hilo de dibujo por imagen,
+             * espd = ms que el juego esperó al dibujo (gfxtask_wait). */
+            extern int g_p3dsRenderThr, p3ds_rthr_state;
+            extern uint64_t g_p3dsRenderWaitTicks, g_p3dsRenderBusyTicks;
+            printf("\x1b[32m  nuc1dib=%d(%d) dibu=%.1f espd=%.1f\x1b[0m\n",
+                   g_p3dsRenderThr, p3ds_rthr_state,
+                   (double)g_p3dsRenderBusyTicks * tickMs / frames,
+                   (double)g_p3dsRenderWaitTicks * tickMs / frames);
+            g_p3dsRenderBusyTicks = g_p3dsRenderWaitTicks = 0;
         }
         /* Desglose del sonido (ms por imagen): descomprimir, cambiar
          * velocidad, volumen/paneo, mezclas, filtros. */
@@ -572,9 +758,43 @@ static void p3ds_perf_report(void) {
                (unsigned long)(g_d3TriOut / frames),
                (unsigned long)(g_d3TriClip / frames));
         {
-            extern uint32_t g_d3GuardTris;
-            printf("\x1b[35m  lados=%lu\x1b[0m\n", (unsigned long)(g_d3GuardTris / frames));
+            {
+                extern uint64_t g_d3PrepA, g_d3PrepB, g_d3PrepC, g_d3PrepD, g_d3PrepE;
+                printf("\x1b[35m  prep: modos=%.1f comb=%.1f tex=%.1f resto=%.1f lote=%.1f\x1b[0m\n",
+                       (double)g_d3PrepA * tickMs / frames, (double)g_d3PrepB * tickMs / frames,
+                       (double)g_d3PrepC * tickMs / frames, (double)g_d3PrepD * tickMs / frames,
+                       (double)g_d3PrepE * tickMs / frames);
+                g_d3PrepA = g_d3PrepB = g_d3PrepC = g_d3PrepD = g_d3PrepE = 0;
+            }
+            extern uint32_t g_d3GuardTris, g_d3TinyCulled;
+            extern int g_d3TinyCull;
+            printf("\x1b[35m  lados=%lu chicos=%lu (nivel %d)\x1b[0m\n", (unsigned long)(g_d3GuardTris / frames),
+                   (unsigned long)(g_d3TinyCulled / frames), g_d3TinyCull);
+            {   /* texm: enlaces de textura por imagen: memo / acierto rápido /
+                 * búsqueda completa (ms) / nueva; subidas (ms) */
+                extern uint32_t g_d3BindMemo, g_d3BindAccel, g_d3BindScan, g_d3BindNew, g_d3BindUps;
+                extern uint64_t g_d3BindScanTk, g_d3BindUpTk;
+                printf("\x1b[35m  texm: memo=%lu rap=%lu bus=%lu(%.1f) nue=%lu sub=%lu(%.1f)\x1b[0m\n",
+                       (unsigned long)(g_d3BindMemo / frames), (unsigned long)(g_d3BindAccel / frames),
+                       (unsigned long)(g_d3BindScan / frames), (double)g_d3BindScanTk * tickMs / frames,
+                       (unsigned long)(g_d3BindNew / frames), (unsigned long)(g_d3BindUps / frames),
+                       (double)g_d3BindUpTk * tickMs / frames);
+                g_d3BindMemo = g_d3BindAccel = g_d3BindScan = g_d3BindNew = g_d3BindUps = 0;
+                g_d3BindScanTk = g_d3BindUpTk = 0;
+                {
+                    extern uint64_t g_d3BindKeyTk, g_d3BindLookTk, g_d3BindAfterTk;
+                    extern uint32_t g_d3BindTabHit;
+                    extern int g_d3BindTable;
+                    printf("\x1b[35m  bind: clave=%.1f busca=%.1f despues=%.1f tabla=%d(%lu)\x1b[0m\n",
+                           (double)g_d3BindKeyTk * tickMs / frames, (double)g_d3BindLookTk * tickMs / frames,
+                           (double)g_d3BindAfterTk * tickMs / frames, g_d3BindTable,
+                           (unsigned long)(g_d3BindTabHit / frames));
+                    g_d3BindTabHit = 0;
+                    g_d3BindKeyTk = g_d3BindLookTk = g_d3BindAfterTk = 0;
+                }
+            }
             g_d3GuardTris = 0;
+            g_d3TinyCulled = 0;
         }
         /* Lectura de la lista de dibujo (ms y cuentas por imagen):
          *   run  todo el recorrido de la lista (incluye vtx y poli)
@@ -608,6 +828,7 @@ static void p3ds_perf_report(void) {
         g_dkr3dsVtxCount = g_dkr3dsBinds = 0;
         g_dkr3dsTicksAudio = 0;
         g_dkr3dsTicksAudioCore = 0;
+        { extern uint64_t g_p3dsIntWaitTicks, g_p3dsDspTicks; g_p3dsIntWaitTicks = 0; g_p3dsDspTicks = 0; }
     }
 }
 #undef printf

@@ -167,12 +167,13 @@ static void nm_log(const char *fmt, ...) {
     char buf[256];
     va_list ap;
     FILE *f;
-    /* red_anfitrion.txt / red_invitado.txt solo en modo técnico. */
-    if (!g_p3dsDebugMode) return;
+    /* red_anfitrion.txt / red_invitado.txt: en modo técnico, y desde el
+     * 08/12 también en modo normal si el build es LOGS=1. */
+    if (!g_p3dsDebugMode && !P3DS_LOGS) return;
     va_start(ap, fmt);
     vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
-    printf("%s\n", buf);
+    if (g_p3dsDebugMode) printf("%s\n", buf);
     if (!P3DS_LOGS) return;
     f = fopen(s_host ? "sdmc:/3ds/dkr/red_anfitrion.txt"
                      : "sdmc:/3ds/dkr/red_invitado.txt", s_logged ? "a" : "w");
@@ -355,6 +356,13 @@ static bool nm_drain(void *context, uint32_t epoch, uint32_t tick,
     u32 waitedMs;
     int s;
     (void)context; (void)epoch; (void)count;
+
+    /* 08/12: sonido en el hilo también en red (Old): antes de la lógica de
+     * esta imagen, el sonido pedido hasta ahora tiene que estar hecho. */
+    {
+        extern void p3ds_audthr_wait_idle(void);
+        p3ds_audthr_wait_idle();
+    }
 
     /* Imagen 1 = empieza una carrera (la primera o una revancha). */
     if (tick == 1u) {

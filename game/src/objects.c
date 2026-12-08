@@ -4102,6 +4102,34 @@ void adventure_party_trophy_award_note(Settings *settings) {
  * Sets up the racer spawning. Initialising vehicle types, racer count, then
  * spawning them into the world in their assigned order.
  */
+#ifdef __3DS__
+/* 08/12: adornos que la 3DS vieja quita en 1 jugador (ver track_setup_racers). */
+int g_p3dsOldDecor = 1;
+static s32 p3ds_old_drop_decor(Object *obj, s32 raceType) {
+    extern int g_p3dsIsNew3DS, g_p3dsNetMatch;
+    if (g_p3dsIsNew3DS || g_p3dsNetMatch || !g_p3dsOldDecor || obj == NULL ||
+        raceType != RACETYPE_DEFAULT) { /* solo carreras normales */
+        return FALSE;
+    }
+    switch (obj->behaviorId) {
+        case BHV_SCENERY:
+        case BHV_FISH:
+        case BHV_DINO_WHALE:
+        case BHV_BUTTERFLY:
+        case BHV_FROG:
+        case BHV_SMOKE:
+        case BHV_TORCH_MIST:
+        case BHV_ANIMATED_OBJECT:
+        case BHV_ANIMATED_OBJECT_2:
+        case BHV_ANIMATED_OBJECT_3:
+        case BHV_ANIMATED_OBJECT_4:
+            return TRUE;
+        default:
+            return FALSE;
+    }
+}
+#endif
+
 void track_setup_racers(Vehicle vehicle, u32 entranceID, s32 playerCount) {
     LevelObjectEntry_Racer *racerEntry;
     Object *curObj;
@@ -4318,7 +4346,9 @@ void track_setup_racers(Vehicle vehicle, u32 entranceID, s32 playerCount) {
          * ya decide su número aparte (4 si hay una 3DS vieja). */
         extern int g_p3dsIsNew3DS;
         extern int g_p3dsNetMatch;
-        if (!g_p3dsIsNew3DS && !g_p3dsNetMatch && gNumRacers > 6 && numPlayers <= 6) {
+        /* 08/12: Vanar vuelve a 8 corredores en la Old (g_p3dsOld6 = 0). */
+        const int p3dsOld6 = 0; /* 1 = volver a 6 corredores en la Old */
+        if (p3dsOld6 && !g_p3dsIsNew3DS && !g_p3dsNetMatch && gNumRacers > 6 && numPlayers <= 6) {
             gNumRacers = 6;
         }
     }
@@ -4594,6 +4624,17 @@ void track_setup_racers(Vehicle vehicle, u32 entranceID, s32 playerCount) {
             } else if (i & OBJECT_HEADER_NO_MULTIPLATER && numPlayers >= 2) {
                 free_object(racerObj);
             }
+#ifdef __3DS__
+            /* 08/12 (Vanar): en las 3DS viejas, carreras de 1 jugador sin los
+             * adornos que el juego ya quita en multijugador (árboles,
+             * dinosaurios, peces, mariposas...). Solo adornos: monedas, llaves,
+             * globos, puertas, plátanos, etc. se quedan. Solo carreras normales
+             * (no mundo central, jefes, desafíos, escenas ni red). */
+            else if ((i & OBJECT_HEADER_NO_MULTIPLATER) && numPlayers == 1 &&
+                     p3ds_old_drop_decor(racerObj, raceType)) {
+                free_object(racerObj);
+            }
+#endif
         }
     }
 #if defined(NATIVE_PORT) && !defined(MDKR_ADVENTURE_PARTY_OMIT)
@@ -8890,6 +8931,19 @@ static s32 racer_model_index_for_view(Object *obj, Object_Racer *racer,
             thresholds += 5;
         }
         scaledDistance = (s32)distance >> 3;
+#ifdef __3DS__
+        {   /* 08/12 (Old 3DS): los karts de la IA pasan antes a sus modelos
+             * de menos detalle (el juego ya los cambia con la distancia; esto
+             * solo adelanta el cambio). El del jugador no cambia. Nunca en
+             * red (las dos consolas deben elegir igual). */
+            extern int g_p3dsIsNew3DS, g_p3dsNetMatch;
+            extern float g_p3dsRacerLod;
+            if (!g_p3dsIsNew3DS && !g_p3dsNetMatch && racer->playerIndex == PLAYER_COMPUTER &&
+                g_p3dsRacerLod > 1.0f) {
+                scaledDistance = (s32)((f32)scaledDistance * g_p3dsRacerLod);
+            }
+        }
+#endif
         if (distance < 0.0f) {
             distance = 0.0f;
         } else if (distance > 3500.0f) {

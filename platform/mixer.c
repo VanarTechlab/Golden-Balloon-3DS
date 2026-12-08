@@ -28,6 +28,50 @@
 #include "fs_utf8.h"
 #include "mixer.h"
 
+#if defined(__3DS__)
+/* 07/12 (Old 3DS): "RSP diferido". En la N64 el CPU solo ARMABA la lista de
+ * comandos de sonido y el RSP la ejecutaba aparte, en paralelo. En el port,
+ * cada comando se ejecutaba al momento, dentro de alAudioFrame, con el
+ * candado osSetIntMask tomado -> el juego esperaba al hilo de sonido todo el
+ * bloque (MEDIDO en 2DS: esp ~10-21 ms de ~14-28 ms de sonido por imagen).
+ * Aquí las funciones de abajo pasan a llamarse *_x (ejecutar) y las públicas
+ * (al final del archivo) GUARDAN el comando si el diferido está activo; luego
+ * mixerDeferRun() los ejecuta en orden, ya sin el candado. */
+#define mixerSegment mixerSegment_x
+#define mixerSetBuffer mixerSetBuffer_x
+#define mixerClearBuffer mixerClearBuffer_x
+#define mixerLoadBuffer mixerLoadBuffer_x
+#define mixerLoadBufferSwap16 mixerLoadBufferSwap16_x
+#define mixerSaveBuffer mixerSaveBuffer_x
+#define mixerADPCMdec mixerADPCMdec_x
+#define mixerResample mixerResample_x
+#define mixerEnvMixer mixerEnvMixer_x
+#define mixerInterleave mixerInterleave_x
+#define mixerMix mixerMix_x
+#define mixerSetVolume mixerSetVolume_x
+#define mixerSetLoop mixerSetLoop_x
+#define mixerLoadADPCM mixerLoadADPCM_x
+#define mixerDMEMMove mixerDMEMMove_x
+#define mixerPoleFilter mixerPoleFilter_x
+/* prototipos de las versiones que ejecutan (por si se llaman antes de definirse) */
+void mixerSegment(unsigned int seg, unsigned int base);
+void mixerSetBuffer(unsigned int flags, unsigned int dmemin, unsigned int dmemout, unsigned int count);
+void mixerClearBuffer(unsigned int dmem, unsigned int count);
+void mixerLoadBuffer(const void *addr);
+void mixerLoadBufferSwap16(const void *addr);
+void mixerSaveBuffer(void *addr);
+void mixerADPCMdec(unsigned int flags, void *state);
+void mixerResample(unsigned int flags, unsigned int pitch, void *state);
+void mixerEnvMixer(unsigned int flags, void *state);
+void mixerInterleave(unsigned int left, unsigned int right);
+void mixerMix(unsigned int flags, int16_t gain, unsigned int dmemi, unsigned int dmemo);
+void mixerSetVolume(unsigned int flags, int16_t vol, int16_t voltgt, int16_t volrate);
+void mixerSetLoop(void *state);
+void mixerLoadADPCM(unsigned int count, const void *addr);
+void mixerDMEMMove(unsigned int dmemin, unsigned int dmemout, unsigned int count);
+void mixerPoleFilter(unsigned int flags, int16_t gain, void *state);
+#endif
+
 /* ===== Constants ===== */
 
 #define DMEM_SIZE       8192    /* Double N64 DMEM to prevent overflow on port */
@@ -619,6 +663,17 @@ void mixerEnvMixer(unsigned int flags, void *state) {
         voldry = savedstate->voldry;
         volwet = savedstate->volwet;
     }
+#if defined(__3DS__)
+    /* 07/12: margen contra la saturación (chasquidos). MEDIDO en la 2DS
+     * (sonido.wav): ~6-10 recortes por segundo a 32767 en carrera. Se baja
+     * la ganancia de cada voz (g_p3dsHeadroom, Q15) antes de sumar; lo
+     * guardado en el estado sigue siendo el valor original. */
+    extern int g_p3dsHeadroom;
+    const int16_t vds = (int16_t)(((int32_t)voldry * g_p3dsHeadroom) >> 15);
+    const int16_t vws = (int16_t)(((int32_t)volwet * g_p3dsHeadroom) >> 15);
+#else
+    const int16_t vds = voldry, vws = volwet;
+#endif
 
 #if defined(__3DS__)
     /* Port de 3DS: camino rápido con el volumen quieto (rate 0 en los dos
@@ -635,10 +690,10 @@ void mixerEnvMixer(unsigned int flags, void *state) {
         }
         {
             const int16_t v0 = (int16_t)(t[0] >> 16), v1 = (int16_t)(t[1] >> 16);
-            g0 = clamp16((v0 * voldry + 0x4000) >> 15);
-            g1 = clamp16((v1 * voldry + 0x4000) >> 15);
-            g2 = clamp16((v0 * volwet + 0x4000) >> 15);
-            g3 = clamp16((v1 * volwet + 0x4000) >> 15);
+            g0 = clamp16((v0 * vds + 0x4000) >> 15);
+            g1 = clamp16((v1 * vds + 0x4000) >> 15);
+            g2 = clamp16((v0 * vws + 0x4000) >> 15);
+            g3 = clamp16((v1 * vws + 0x4000) >> 15);
         }
         if (nsamples > 0) {
             for (i = 0; i < nsamples; ++i) {
@@ -671,10 +726,10 @@ void mixerEnvMixer(unsigned int flags, void *state) {
                 vol[j] = t[j] >> 16;
             }
 
-            gain[0] = clamp16((vol[0] * voldry + 0x4000) >> 15);
-            gain[1] = clamp16((vol[1] * voldry + 0x4000) >> 15);
-            gain[2] = clamp16((vol[0] * volwet + 0x4000) >> 15);
-            gain[3] = clamp16((vol[1] * volwet + 0x4000) >> 15);
+            gain[0] = clamp16((vol[0] * vds + 0x4000) >> 15);
+            gain[1] = clamp16((vol[1] * vds + 0x4000) >> 15);
+            gain[2] = clamp16((vol[0] * vws + 0x4000) >> 15);
+            gain[3] = clamp16((vol[1] * vws + 0x4000) >> 15);
 
             {
                 const int16_t insamp = in[sample_idx];
@@ -967,5 +1022,130 @@ void mixerPoleFilter(unsigned int flags, int16_t gain, void *state) {
     unsigned long long t0 = svcGetSystemTick();
     mixerPoleFilter_raw(flags, gain, state);
     g_p3dsMixTicks[4] += svcGetSystemTick() - t0;
+}
+#endif
+
+#if defined(__3DS__)
+/* ===== RSP diferido (ver arriba) ===== */
+#undef mixerSegment
+#undef mixerSetBuffer
+#undef mixerClearBuffer
+#undef mixerLoadBuffer
+#undef mixerLoadBufferSwap16
+#undef mixerSaveBuffer
+#undef mixerADPCMdec
+#undef mixerResample
+#undef mixerEnvMixer
+#undef mixerInterleave
+#undef mixerMix
+#undef mixerSetVolume
+#undef mixerSetLoop
+#undef mixerLoadADPCM
+#undef mixerDMEMMove
+#undef mixerPoleFilter
+
+enum { DOP_SEG, DOP_SETBUF, DOP_CLEAR, DOP_LOAD, DOP_LOADSW, DOP_SAVE, DOP_ADPCM,
+       DOP_RES, DOP_ENV, DOP_INTER, DOP_MIX, DOP_SETVOL, DOP_SETLOOP, DOP_LOADADPCM,
+       DOP_MOVE, DOP_POLE };
+typedef struct { uint8_t op; uint32_t a, b, c, d; const void *p; } DeferCmd;
+#define DEFER_MAX 4096   /* MEDIDO 2DS: hasta 2507 comandos por bloque */
+static DeferCmd s_dcmd[DEFER_MAX];
+static int s_dn;
+static int s_defer;                 /* 1 = guardando comandos */
+unsigned g_p3dsDeferOverflow;
+int g_p3dsHeadroom = 32768;      /* Q15: 32768 = 100 % (main_3ds.c pone el de la Old) */       /* veces que se llenó la lista (se ejecutó al momento) */
+unsigned g_p3dsDeferMaxCmds;        /* máximo de comandos en un bloque */
+
+static void defer_exec(const DeferCmd *c) {
+    switch (c->op) {
+    case DOP_SEG:       mixerSegment_x(c->a, c->b); break;
+    case DOP_SETBUF:    mixerSetBuffer_x(c->a, c->b, c->c, c->d); break;
+    case DOP_CLEAR:     mixerClearBuffer_x(c->a, c->b); break;
+    case DOP_LOAD:      mixerLoadBuffer_x(c->p); break;
+    case DOP_LOADSW:    mixerLoadBufferSwap16_x(c->p); break;
+    case DOP_SAVE:      mixerSaveBuffer_x((void *)c->p); break;
+    case DOP_ADPCM:     mixerADPCMdec_x(c->a, (void *)c->p); break;
+    case DOP_RES:       mixerResample_x(c->a, c->b, (void *)c->p); break;
+    case DOP_ENV:       mixerEnvMixer_x(c->a, (void *)c->p); break;
+    case DOP_INTER:     mixerInterleave_x(c->a, c->b); break;
+    case DOP_MIX:       mixerMix_x(c->a, (int16_t)c->b, c->c, c->d); break;
+    case DOP_SETVOL:    mixerSetVolume_x(c->a, (int16_t)c->b, (int16_t)c->c, (int16_t)c->d); break;
+    case DOP_SETLOOP:   mixerSetLoop_x((void *)c->p); break;
+    case DOP_LOADADPCM: mixerLoadADPCM_x(c->a, c->p); break;
+    case DOP_MOVE:      mixerDMEMMove_x(c->a, c->b, c->c); break;
+    case DOP_POLE:      mixerPoleFilter_x(c->a, (int16_t)c->b, (void *)c->p); break;
+    }
+}
+
+static void defer_flush(void) {
+    int i;
+    if (s_dn > (int)g_p3dsDeferMaxCmds) g_p3dsDeferMaxCmds = (unsigned)s_dn;
+    for (i = 0; i < s_dn; i++) defer_exec(&s_dcmd[i]);
+    s_dn = 0;
+}
+
+/* Guarda un comando; si la lista está llena, ejecuta lo pendiente al momento
+ * (mismo orden: el resultado es el mismo, solo se pierde la ventaja). */
+static int defer_put(uint8_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d, const void *p) {
+    DeferCmd *x;
+    if (!s_defer) return 0;
+    if (s_dn >= DEFER_MAX) { g_p3dsDeferOverflow++; defer_flush(); }
+    x = &s_dcmd[s_dn++];
+    x->op = op; x->a = a; x->b = b; x->c = c; x->d = d; x->p = p;
+    return 1;
+}
+
+void mixerDeferBegin(void) { s_dn = 0; s_defer = 1; }
+void mixerDeferRun(void)   { s_defer = 0; defer_flush(); }
+
+void mixerSegment(unsigned int seg, unsigned int base) {
+    if (!defer_put(DOP_SEG, seg, base, 0, 0, 0)) mixerSegment_x(seg, base);
+}
+void mixerSetBuffer(unsigned int flags, unsigned int dmemin, unsigned int dmemout, unsigned int count) {
+    if (!defer_put(DOP_SETBUF, flags, dmemin, dmemout, count, 0)) mixerSetBuffer_x(flags, dmemin, dmemout, count);
+}
+void mixerClearBuffer(unsigned int dmem, unsigned int count) {
+    if (!defer_put(DOP_CLEAR, dmem, count, 0, 0, 0)) mixerClearBuffer_x(dmem, count);
+}
+void mixerLoadBuffer(const void *addr) {
+    if (!defer_put(DOP_LOAD, 0, 0, 0, 0, addr)) mixerLoadBuffer_x(addr);
+}
+void mixerLoadBufferSwap16(const void *addr) {
+    if (!defer_put(DOP_LOADSW, 0, 0, 0, 0, addr)) mixerLoadBufferSwap16_x(addr);
+}
+void mixerSaveBuffer(void *addr) {
+    if (!defer_put(DOP_SAVE, 0, 0, 0, 0, addr)) mixerSaveBuffer_x(addr);
+}
+void mixerADPCMdec(unsigned int flags, void *state) {
+    if (!defer_put(DOP_ADPCM, flags, 0, 0, 0, state)) mixerADPCMdec_x(flags, state);
+}
+void mixerResample(unsigned int flags, unsigned int pitch, void *state) {
+    if (!defer_put(DOP_RES, flags, pitch, 0, 0, state)) mixerResample_x(flags, pitch, state);
+}
+void mixerEnvMixer(unsigned int flags, void *state) {
+    if (!defer_put(DOP_ENV, flags, 0, 0, 0, state)) mixerEnvMixer_x(flags, state);
+}
+void mixerInterleave(unsigned int left, unsigned int right) {
+    if (!defer_put(DOP_INTER, left, right, 0, 0, 0)) mixerInterleave_x(left, right);
+}
+void mixerMix(unsigned int flags, int16_t gain, unsigned int dmemi, unsigned int dmemo) {
+    if (!defer_put(DOP_MIX, flags, (uint32_t)(uint16_t)gain, dmemi, dmemo, 0)) mixerMix_x(flags, gain, dmemi, dmemo);
+}
+void mixerSetVolume(unsigned int flags, int16_t vol, int16_t voltgt, int16_t volrate) {
+    if (!defer_put(DOP_SETVOL, flags, (uint32_t)(uint16_t)vol, (uint32_t)(uint16_t)voltgt,
+                   (uint32_t)(uint16_t)volrate, 0))
+        mixerSetVolume_x(flags, vol, voltgt, volrate);
+}
+void mixerSetLoop(void *state) {
+    if (!defer_put(DOP_SETLOOP, 0, 0, 0, 0, state)) mixerSetLoop_x(state);
+}
+void mixerLoadADPCM(unsigned int count, const void *addr) {
+    if (!defer_put(DOP_LOADADPCM, count, 0, 0, 0, addr)) mixerLoadADPCM_x(count, addr);
+}
+void mixerDMEMMove(unsigned int dmemin, unsigned int dmemout, unsigned int count) {
+    if (!defer_put(DOP_MOVE, dmemin, dmemout, count, 0, 0)) mixerDMEMMove_x(dmemin, dmemout, count);
+}
+void mixerPoleFilter(unsigned int flags, int16_t gain, void *state) {
+    if (!defer_put(DOP_POLE, flags, (uint32_t)(uint16_t)gain, 0, 0, state)) mixerPoleFilter_x(flags, gain, state);
 }
 #endif

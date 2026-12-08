@@ -351,7 +351,41 @@ s16 *amAudioSynthFrame(s32 frameSamples) {
         sPortOutIdx = 0;
     }
 
+#ifdef __3DS__
+    {
+        /* Old 3DS: se arma la lista de sonido con el candado del juego tomado
+         * y se ejecuta (lo caro) sin él, como el RSP de la N64 (mixer.c).
+         * 07/12 (chasquidos solo en Old): a pocos fps el bloque llega a ser
+         * muy largo (hasta 1792 muestras; la N64 usaba bloques cortos).
+         * Se parte en trozos de como mucho g_p3dsAudSub muestras, cada uno
+         * un alAudioFrame normal seguido en el mismo búfer de salida. */
+        extern int  p3ds_audthr_dsp_begin(void);
+        extern void p3ds_audthr_dsp_end(void);
+        extern int g_p3dsAudSub;
+        extern unsigned g_p3dsAudBlkMax;
+        s32 done = 0;
+        if ((u32)frameSamples > g_p3dsAudBlkMax) g_p3dsAudBlkMax = (u32)frameSamples;
+        while (done < frameSamples) {
+            s32 n = frameSamples - done;
+            int diferido;
+            if (g_p3dsAudSub >= 64 && n > g_p3dsAudSub) n = g_p3dsAudSub & ~0xf;
+            if (done > 0) {
+                __clearAudioDMA();
+            }
+            diferido = p3ds_audthr_dsp_begin();
+            alAudioFrame(__am.ACMDList[sPortAcmdIdx], &gAudioCmdLen, outBuf + done * 2, n);
+            if (diferido) {
+                p3ds_audthr_dsp_end();
+            }
+            done += n;
+            if (done < frameSamples) {
+                sPortAcmdIdx ^= 1;
+            }
+        }
+    }
+#else
     alAudioFrame(__am.ACMDList[sPortAcmdIdx], &gAudioCmdLen, outBuf, frameSamples);
+#endif
     sPortAcmdIdx ^= 1;
 
     return outBuf;
@@ -601,6 +635,9 @@ static s32 __amDMA(s32 addr, s32 len, UNUSED void *state) {
      * pointer, it's better than nothing
      */
     if (!dmaPtr) {
+#ifdef __3DS__
+        { extern unsigned g_p3dsAudDmaOut; g_p3dsAudDmaOut++; }   /* medidor "dmafalta" */
+#endif
         stubbed_printf("OH DEAR - No audio DMA buffers left\n");
         return (int) osVirtualToPhysical(lastDmaPtr->ptr) + delta;
     }
@@ -708,6 +745,9 @@ static void __clearAudioDMA(void) {
         dmaPtr = nextPtr;
     }
 
+#ifdef __3DS__
+    { extern unsigned g_p3dsAudDmaMax; if (nextDMA > g_p3dsAudDmaMax) g_p3dsAudDmaMax = nextDMA; }
+#endif
     nextDMA = 0; /* reset */
     audFrameCt++;
 }

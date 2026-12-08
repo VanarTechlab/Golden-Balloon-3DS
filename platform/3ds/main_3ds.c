@@ -50,6 +50,7 @@ int g_p3dsDebugMode = 0;
 /* Salida de texto que no hace nada (stdout/stderr en modo normal: escribir
  * en la consola costaría CPU y pintaría encima del HUD). */
 #include <sys/iosupport.h>
+#include <stdarg.h>
 static ssize_t p3ds_null_write(struct _reent *r, void *fd, const char *ptr, size_t len) {
     (void)r; (void)fd; (void)ptr;
     return (ssize_t)len;
@@ -58,6 +59,109 @@ static const devoptab_t s_nullOut = {
     .name = "null",
     .write_r = p3ds_null_write,
 };
+
+/* 08/12 (multijugador): con LOGS=1, todo lo que el juego escribe en stderr
+ * (mensajes [online-session], [ROLLBACK], [FATAL]...) se copia también en
+ * sdmc:/3ds/dkr/errores.txt, en modo normal y en modo técnico. */
+#ifndef P3DS_LOGS
+#define P3DS_LOGS 0
+#endif
+void p3ds_errores_log(const char *fmt, ...) {
+#if P3DS_LOGS
+    char buf[300];
+    va_list ap;
+    FILE *f;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    f = fopen("sdmc:/3ds/dkr/errores.txt", "a");
+    if (f) { fprintf(f, "%s\n", buf); fclose(f); }
+#else
+    (void)fmt;
+#endif
+}
+#if P3DS_LOGS
+static const devoptab_t *s_errPrev;
+/* 08/12: MEDIDO en la 2DS que abrir/escribir/cerrar errores.txt en cada
+ * trozo de stderr costaba 16-50 ms por llamada en el hilo del juego (cientos
+ * de ms por carga de pista). Ahora las líneas se juntan en memoria y van a
+ * tirones.txt ("err: ...") con el hilo de fondo, como el resto del registro. */
+void p3ds_tirones_log(const char *fmt, ...);
+static char s_errLine[256];
+static size_t s_errLen;
+static ssize_t p3ds_err_write(struct _reent *r, void *fd, const char *ptr, size_t len) {
+    size_t i;
+    for (i = 0; i < len; i++) {
+        const char c = ptr[i];
+        if (c == '\n' || s_errLen >= sizeof(s_errLine) - 1) {
+            s_errLine[s_errLen] = 0;
+            if (s_errLen) p3ds_tirones_log("err: %s", s_errLine);
+            s_errLen = 0;
+            if (c == '\n') continue;
+        }
+        s_errLine[s_errLen++] = c;
+    }
+    if (s_errPrev && s_errPrev->write_r) return s_errPrev->write_r(r, fd, ptr, len);
+    return (ssize_t)len;
+}
+static devoptab_t s_errOut = { .name = "err", .write_r = p3ds_err_write };
+/* 08/12 (tirones en menús de la Old): cada operación de la SD (abrir,
+ * escribir, cerrar, renombrar, borrar) que tarde más de 15 ms se apunta en
+ * tirones.txt con el archivo y si fue el hilo del juego o otro. */
+extern void p3ds_tirones_log(const char *fmt, ...);
+static devoptab_t s_sdmcWrap;
+static const devoptab_t *s_sdmcOrig;
+static char s_sdLastPath[96];
+#define SDW_T0() const u64 sdwT0 = svcGetSystemTick()
+#define SDW_LOG(op, path) do { \
+        const double sdwMs = (double)(svcGetSystemTick() - sdwT0) / 268111.856; \
+        /* solo el hilo del juego (el de fondo ya apunta sus guardados y es \
+         * el que escribe tirones.txt) */ \
+        if (sdwMs > 15.0 && threadGetCurrent() == NULL) \
+            p3ds_tirones_log("SD lenta (juego): %s %s %.0f ms", op, (path) ? (path) : "?", sdwMs); \
+    } while (0)
+static int sdw_open(struct _reent *r, void *fs, const char *path, int flags, int mode) {
+    SDW_T0(); int ret = s_sdmcOrig->open_r(r, fs, path, flags, mode);
+    if (threadGetCurrent() == NULL) snprintf(s_sdLastPath, sizeof(s_sdLastPath), "%s", path ? path : "?");
+    SDW_LOG((flags & 3) ? "abrir(esc)" : "abrir", path); return ret;
+}
+static int sdw_close(struct _reent *r, void *fd) {
+    SDW_T0(); int ret = s_sdmcOrig->close_r(r, fd); SDW_LOG("cerrar", s_sdLastPath); return ret;
+}
+static ssize_t sdw_write(struct _reent *r, void *fd, const char *p, size_t n) {
+    SDW_T0(); ssize_t ret = s_sdmcOrig->write_r(r, fd, p, n); SDW_LOG("escribir", s_sdLastPath); return ret;
+}
+static ssize_t sdw_read(struct _reent *r, void *fd, char *p, size_t n) {
+    SDW_T0(); ssize_t ret = s_sdmcOrig->read_r(r, fd, p, n); SDW_LOG("leer", s_sdLastPath); return ret;
+}
+static int sdw_rename(struct _reent *r, const char *a, const char *b) {
+    SDW_T0(); int ret = s_sdmcOrig->rename_r(r, a, b); SDW_LOG("renombrar", b); return ret;
+}
+static int sdw_unlink(struct _reent *r, const char *a) {
+    SDW_T0(); int ret = s_sdmcOrig->unlink_r(r, a); SDW_LOG("borrar", a); return ret;
+}
+static void p3ds_sdwrap_install(void) {
+    int idx = FindDevice("sdmc:");
+    if (idx < 0) return;
+    s_sdmcOrig = devoptab_list[idx];
+    s_sdmcWrap = *s_sdmcOrig;
+    if (s_sdmcOrig->open_r)   s_sdmcWrap.open_r = sdw_open;
+    if (s_sdmcOrig->close_r)  s_sdmcWrap.close_r = sdw_close;
+    if (s_sdmcOrig->write_r)  s_sdmcWrap.write_r = sdw_write;
+    if (s_sdmcOrig->read_r)   s_sdmcWrap.read_r = sdw_read;
+    if (s_sdmcOrig->rename_r) s_sdmcWrap.rename_r = sdw_rename;
+    if (s_sdmcOrig->unlink_r) s_sdmcWrap.unlink_r = sdw_unlink;
+    devoptab_list[idx] = &s_sdmcWrap;
+}
+static void p3ds_err_install(void) {
+    p3ds_sdwrap_install();
+    s_errPrev = devoptab_list[STD_ERR];
+    devoptab_list[STD_ERR] = &s_errOut;
+    p3ds_errores_log("--- sesion iniciada (%s, %s) ---",
+                     g_p3dsIsNew3DS ? "New" : "Old",
+                     g_p3dsDebugMode ? "tecnico" : "normal");
+}
+#endif
 
 extern void osInitialize(void);
 extern void thread0_create(void);
@@ -202,9 +306,14 @@ int main(int argc, char **argv) {
     cia_mark("3 consola");
     hidScanInput();
     {
-        /* Multijugador local: mantener L al abrir el juego. Sin pantalla de
-         * pregunta ni espera (v0.90). */
-        bool netTest = (hidKeysHeld() & KEY_L) != 0;
+        /* Atajo de prueba antiguo (mantener L al abrir): quitado después de
+         * v0.90. El multijugador se usa con el botón táctil "MULTIJUGADOR
+         * INALAMBRICO" del menú de Aventura / Tracks. Para volver a activarlo
+         * al probar: compilar con -DP3DS_NET_TEST_L=1. */
+#ifndef P3DS_NET_TEST_L
+#define P3DS_NET_TEST_L 0
+#endif
+        bool netTest = P3DS_NET_TEST_L && (hidKeysHeld() & KEY_L) != 0;
         if (!netTest) goto no_net_test;
     }
     {
@@ -221,10 +330,26 @@ int main(int argc, char **argv) {
     }
 no_net_test:
     cia_mark("4 despues de la pregunta de red");
+#if P3DS_LOGS
+    /* Modo técnico (SELECT al abrir): solo en builds de prueba (LOGS=1).
+     * 08/12: Vanar lo quita de las versiones de distribución. */
     if (hidKeysHeld() & KEY_SELECT) {
         g_p3dsDebugMode = 1;
         g_p3dsBottomHud = 0;
     }
+#endif
+#if P3DS_LOGS
+    /* 07/12 (chasquidos): en modo técnico, si existe
+     * sdmc:/3ds/dkr/grabar_sonido.txt, se graba el sonido calculado (lo que
+     * va al altavoz) en sdmc:/3ds/dkr/sonido.wav (~5 MB por minuto). */
+    if (g_p3dsDebugMode) {
+        FILE *gs = fopen("sdmc:/3ds/dkr/grabar_sonido.txt", "r");
+        if (gs != NULL) {
+            fclose(gs);
+            setenv("MDKR_AUDIO_DUMP", "sdmc:/3ds/dkr/sonido.wav", 1);
+        }
+    }
+#endif
     {
         bool isNew = false;
         APT_CheckNew3DS(&isNew);
@@ -237,12 +362,30 @@ no_net_test:
          * técnico la cambia. */
         extern int g_d3DrawLevel;
         g_d3DrawLevel = g_p3dsIsNew3DS ? 1 : 4; /* Old: 40 % (pedido 25/11) */
+        {   /* 07/12: Old 3DS quita triángulos < 1 px (nivel 2). El nivel 3
+             * (< 2 px) hacía ver los karts lejanos más pequeños (2DS). */
+            extern int g_d3TinyCull;
+            g_d3TinyCull = g_p3dsIsNew3DS ? 0 : 2;
+        }
+        {   /* 07/12: Old 3DS con 70 % de ganancia por voz (contra los
+             * chasquidos por saturación medidos en la 2DS). New sin cambios. */
+            extern int g_p3dsHeadroom;
+            g_p3dsHeadroom = 32768;   /* 100 %: el 70 % NO quitó los chasquidos (2DS) */
+        }
+        {   /* 07/12: Old 3DS parte los bloques de sonido largos (chasquidos). */
+            extern int g_p3dsAudSub;
+            g_p3dsAudSub = g_p3dsIsNew3DS ? 0 : 736;
+        }
+        {   /* 08/12: Old 3DS, karts de la IA con menos detalle antes (x3). */
+            extern float g_p3dsRacerLod;
+            g_p3dsRacerLod = g_p3dsIsNew3DS ? 1.0f : 3.0f;   /* Vanar: x2 y x3 los mejores; x3 = más fps */
+        }
     }
     if (g_p3dsIsNew3DS) {
         osSetSpeedupEnable(true); /* New 3DS: 804 MHz + caché L2 */
     } else {
         extern int g_d3Fog;
-        g_d3Fog = 0; /* 3DS vieja: sin niebla por ahora (A + tocar la activa) */
+        g_d3Fog = 0; /* 08/12: Vanar quita la niebla en la Old (antes nivel 3). A + tocar la cambia en modo técnico. */
     }
     /* 3DS vieja: el sonido se queda a 22050 Hz. Se probó 16000 Hz (menos
      * trabajo) y se oía mal; g_dkr3dsOutputRate sigue disponible por si se
@@ -254,7 +397,7 @@ no_net_test:
     /* Texto de arranque (versión, modo, New/Old 3DS): solo en modo técnico.
      * La detección New/Old se sigue haciendo, pero ya no se muestra. */
     if (g_p3dsDebugMode) {
-        printf("\x1b[33mGolden Balloon 3DS\x1b[0m v0.90\n");
+        printf("\x1b[33mGolden Balloon 3DS\x1b[0m v0.9.5\n");
         printf("Diddy Kong Racing - decomp DavidSM64\n");
         printf("Modo: \x1b[36mtecnico\x1b[0m (consola y medidor)\n");
         printf("Consola: %s\n\n", g_p3dsIsNew3DS
@@ -321,11 +464,18 @@ no_net_test:
         devoptab_list[STD_OUT] = &s_nullOut;
         devoptab_list[STD_ERR] = &s_nullOut;
     }
+#if P3DS_LOGS
+    p3ds_err_install();
+#endif
 
     cia_mark("9 arrancando el juego");
     osInitialize();
     thread0_create();
     thread3_main(NULL); /* vuelve cuando se pide salir */
+    {   /* dibujo en el núcleo 1: esperar a que termine antes de cerrar */
+        extern void p3ds_render_async_finish(void);
+        p3ds_render_async_finish();
+    }
 
 shutdown:
     if (!platform_exit_requested()) {

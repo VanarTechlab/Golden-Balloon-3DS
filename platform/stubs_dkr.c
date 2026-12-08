@@ -591,9 +591,9 @@ typedef struct {
     u64 presentationAuthoredTick;
 } ShimScTask;
 
-static void sched_dispatch_task(OSMesg msg) {
-    ShimScTask *t = (ShimScTask *)msg;
-    if (!t) return;
+/* Recorre y dibuja una tarea (todo menos el aviso de "terminado" a la cola
+ * del juego, que hace sched_dispatch_task / sched_async_finish). */
+static void sched_render_task(ShimScTask *t) {
     if (t->task.type == M_GFXTASK) {
         mdkr_web_startup_phase("gfx-task-enter");
         /* One M_GFXTASK == one frame's display list (DKR submits a single gfx
@@ -674,6 +674,45 @@ task_complete:
          * HLE deliberately never reaches gfx_end_frame. */
         gfx_shadow_projected_ranges_reset();
     }
+}
+
+#if defined(__3DS__)
+/* Old 3DS (07/12): dibujo en el núcleo 1, como el RSP/RDP de la N64: el juego
+ * prepara la imagen siguiente mientras se dibuja esta, y espera en
+ * gfxtask_wait (osRecvMesg de la cola de la tarea). Ver render_thread_3ds.c. */
+extern int p3ds_rthr_submit(void (*fn)(void *), void *arg);
+extern void p3ds_rthr_wait(void);
+static ShimScTask *s_asyncTask;   /* tarea que se está dibujando en el otro núcleo */
+static void sched_render_task_thunk(void *arg) {
+    sched_render_task((ShimScTask *)arg);
+}
+static void sched_async_finish(void) {
+    ShimScTask *t = s_asyncTask;
+    if (t == NULL) return;
+    p3ds_rthr_wait();
+    s_asyncTask = NULL;
+    if (t->mesgQueue) {
+        mq_enqueue(t->mesgQueue, (OSMesg)s_gfxDone);
+    }
+}
+/* Para el resto del port: esperar a que no haya dibujo en curso. */
+void p3ds_render_async_finish(void) { sched_async_finish(); }
+#endif
+
+static void sched_dispatch_task(OSMesg msg) {
+    ShimScTask *t = (ShimScTask *)msg;
+    if (!t) return;
+#if defined(__3DS__)
+    sched_async_finish();   /* nunca dos dibujos a la vez */
+    if (t->task.type == M_GFXTASK) {
+        s_asyncTask = t;
+        if (p3ds_rthr_submit(sched_render_task_thunk, t)) {
+            return;   /* se dibuja en el núcleo 1; el aviso va en sched_async_finish */
+        }
+        s_asyncTask = NULL;
+    }
+#endif
+    sched_render_task(t);
     /* Signal task completion so gfxtask_wait()/audio reply recv unblocks. */
     if (t->mesgQueue) {
         mq_enqueue(t->mesgQueue, (OSMesg)s_gfxDone);
@@ -717,6 +756,13 @@ s32 osJamMesg(OSMesgQueue *mq, OSMesg msg, s32 flags) {
 }
 
 s32 osRecvMesg(OSMesgQueue *mq, OSMesg *msg, s32 flags) {
+#if defined(__3DS__)
+    /* gfxtask_wait: si esa tarea se está dibujando en el otro núcleo, esperar
+     * aquí a que termine (deja el aviso en la cola). */
+    if (s_asyncTask != NULL && mq == s_asyncTask->mesgQueue) {
+        sched_async_finish();
+    }
+#endif
     /* Real queued messages take priority (non-video queues; any stray). */
     if (mq && mq->validCount > 0) {
         return mq_dequeue(mq, msg);
@@ -1061,6 +1107,18 @@ s32 osRecvMesg(OSMesgQueue *mq, OSMesg *msg, s32 flags) {
                     s_audioRebasePending);
                 s_audioRebasePending = false;
                 dkr_audio_service_tick();
+#if defined(__3DS__)
+                /* Paso variable (Old 3DS): un paso de 4-6 campos deja 2-3
+                 * bloques de sonido pendientes; hacerlos todos (máx. 3). */
+                if (oracle_variable_ticket) {
+                    extern unsigned dkr_audio_service_pending(void);
+                    int extra = 0;
+                    while (dkr_audio_service_pending() > 0u && extra < 3) {
+                        dkr_audio_service_tick();
+                        extra++;
+                    }
+                }
+#endif
                 gfx_dkr_wait_end(GFX_DKR_WAIT_AUDIO, wait_audio);
             }
 
