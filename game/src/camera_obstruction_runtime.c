@@ -5605,6 +5605,20 @@ void camera_obstruction_runtime_install_config_apply(void) {
 }
 
 void camera_obstruction_tick(int update_rate_fields) {
+#ifdef __3DS__
+    /* 14/12 (Old 3DS): con la política OBSERVE (la de siempre) esto solo MIDE
+     * si la cámara choca con paredes; no mueve la cámara. MEDIDO 2DS: ~2,4 ms
+     * por imagen en la salida. En la Old se salta (g_p3dsCamObs = 0). */
+    {
+        extern int g_p3dsCamObs;
+        extern int g_p3dsNetMatch;   /* 15/12: en red se mide siempre (igual en las dos consolas) */
+        if (!g_p3dsCamObs && !g_p3dsNetMatch &&
+            camera_obstruction_runtime_policy() == MDKR_CAMERA_RUNTIME_OBSERVE) {
+            (void)update_rate_fields;
+            return;
+        }
+    }
+#endif
     const uint64_t finalizer_started = camera_obstruction_perf_begin();
     const s32 viewport_count = camera_obstruction_viewport_count();
     const int cutscene_bank = check_if_showing_cutscene_camera() != 0;

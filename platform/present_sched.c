@@ -438,6 +438,22 @@ void present_sched_set_surface_elided(bool elided) {
     s_surface_elided = elided;
 }
 
+/* 19/12 válvula (3DS): soltar las imágenes atrasadas que se iban a recuperar
+ * sin dibujar. Se llama desde el bucle del juego (después de que la frontera
+ * ya entregó su ticket), así la siguiente frontera vuelve a medir el tiempo. */
+unsigned p3ds_present_drop_debt(void) {
+    unsigned had = (unsigned) s_driver.pending_tickets;
+    s_driver.pending_tickets = 0u;
+    return had;
+}
+
+/* 19/12 vigía (3DS): estado de la cola de imágenes, para fps.txt. */
+void p3ds_present_state(unsigned *pending, int *renderElided, int *surfaceElided) {
+    *pending = (unsigned) host_frame_driver_pending_ticks(&s_driver);
+    *renderElided = s_render_elided ? 1 : 0;
+    *surfaceElided = s_surface_elided ? 1 : 0;
+}
+
 bool present_sched_render_elided(void) {
     return s_render_elided || s_surface_elided;
 }

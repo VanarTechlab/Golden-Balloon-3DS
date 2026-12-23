@@ -98,6 +98,14 @@
 #include "adventure_party/adventure_party_state.h"
 #include "adventure_party/adventure_party_trace.h"
 #include "mdkr_adventure.h" /* mdkr_test_pad_absent test injector */
+
+/* 20/12 limpieza: marca de dónde va el bucle para el vigía (platform_3ds.c).
+ * Solo en builds de prueba (LOGS=1); en la versión normal no hace nada. */
+#if defined(__3DS__) && P3DS_LOGS
+#define P3DS_WHERE(n) do { extern volatile int g_p3dsWhere; g_p3dsWhere = (n); } while (0)
+#else
+#define P3DS_WHERE(n) do { } while (0)
+#endif
 #endif
 
 extern int platform_pace_is_synthetic(void);
@@ -1916,6 +1924,41 @@ void init_game(void) {
  * The main gameplay loop.
  * Contains all game logic, audio and graphics processing.
  */
+#if defined(__3DS__) && MDKR_ENABLE_ONLINE_BETA
+/* 16/12: 1 = en esta imagen se envió el dibujo de la anterior (gfxtask_run_xbus).
+ * Volver al menú tras una partida en red descarga la pista con
+ * unload_level_game(), que espera a la GPU: en una imagen sin envío (la 2DS
+ * se salta dibujos para ponerse al día) esa espera no termina nunca (MEDIDO:
+ * 2DS congelada con la pausa online en pantalla y la música del título). */
+static int sP3dsDispatched;
+
+/* 19/12 (fallo B): una carrera en red cancelada (sin señal del otro: 60 s al
+ * principio, 8 s en carrera) sale de main_game_loop con "return" a MITAD de
+ * la imagen (prepare_tick o validate_boundary). Antes esa salida dejaba:
+ *  1) la lista de dibujo de esta imagen SIN gSPEndDisplayList: la imagen
+ *     siguiente la enviaba igual y el hilo de dibujo leía más allá del final
+ *     ("[DL] unknown display-list opcode" -> error de Luma);
+ *  2) sin esperar el dibujo enviado al principio de esta imagen, mientras
+ *     return_to_room soltaba los modelos de la carrera que ese dibujo leía.
+ * Arreglo: esperar ese dibujo ANTES de soltar nada y, después, dejar la lista
+ * de esta imagen vacía y bien cerrada (igual que la vuelta al título sin
+ * pista). Así la imagen siguiente envía una lista vacía y su gfxtask_wait
+ * termina sola. */
+static void p3ds_net_peer_loss_unwind(void) {
+    if (sP3dsDispatched) {
+        gScreenStatus = gfxtask_wait();
+    }
+    mdkr_online_session_return_to_room_on_peer_loss();
+    gCurrDisplayList = gDisplayLists[gSPTaskNum];
+    gDPFullSync(gCurrDisplayList++);
+    gSPEndDisplayList(gCurrDisplayList++);
+    {
+        extern void p3ds_errores_log(const char *fmt, ...);
+        p3ds_errores_log("Red: carrera cancelada a media imagen (envio=%d): lista cerrada",
+                         sP3dsDispatched);
+    }
+}
+#endif
 void main_game_loop(void) {
     s32 debugLoopCounter;
     s32 framebufferSize;
@@ -1929,7 +1972,7 @@ void main_game_loop(void) {
 
 #ifdef NATIVE_PORT
     logicUpdateRate = video_logic_update_rate(sLogicUpdateRate);
-#ifdef __3DS__
+#if defined(__3DS__) && (P3DS_LOGS || P3DS_FPS)
     {   /* medidor "juego": pasadas del bucle (ticks) y cuántas sin dibujo */
         extern unsigned g_p3dsLoopTicks, g_p3dsLoopElided;
         g_p3dsLoopTicks++;
@@ -1939,6 +1982,35 @@ void main_game_loop(void) {
     present_sched_note_game_update((unsigned)sLogicUpdateRate,
                                    (unsigned)logicUpdateRate);
     elideCatchupRender = present_sched_should_elide_render();
+#ifdef __3DS__
+    {   /* 19/12 VÁLVULA. MEDIDO en la 2DS (vigía v2): al volver al título tras
+         * el online el juego quedaba dando ~30 vueltas por segundo con 2
+         * imágenes "pendientes" que nunca se recuperaban, así que TODAS las
+         * vueltas se saltaban el dibujo (imagen congelada). Si se saltan más de
+         * 8 dibujos seguidos (normalmente son 1-3), se sueltan las pendientes
+         * y se dibuja esta vuelta: el juego va un poco más lento un momento en
+         * vez de quedarse congelado. */
+        static int sElideRun;
+        static int sValveLogs;
+        extern int g_p3dsNetMatch;
+        if (elideCatchupRender && !g_p3dsNetMatch) {   /* en red no se toca el ritmo */
+            if (++sElideRun > 8) {
+                extern unsigned p3ds_present_drop_debt(void);
+                extern void p3ds_errores_log(const char *fmt, ...);
+                unsigned had = p3ds_present_drop_debt();
+                if (sValveLogs < 30) {
+                    sValveLogs++;
+                    p3ds_errores_log("Valvula: %d vueltas seguidas sin dibujo (pendientes=%u, modo=%d): se sueltan y se dibuja",
+                                     sElideRun, had, (int)gGameMode);
+                }
+                elideCatchupRender = 0;
+                sElideRun = 0;
+            }
+        } else {
+            sElideRun = 0;
+        }
+    }
+#endif
     present_sched_set_render_elided(elideCatchupRender != 0);
 #endif
 
@@ -1958,10 +2030,20 @@ void main_game_loop(void) {
         && !elideCatchupRender
 #endif
     ) {
+        P3DS_WHERE(1);
         gfxtask_run_xbus(gDisplayLists[gSPTaskNum], gCurrDisplayList, 0);
+        P3DS_WHERE(2);
         gSPTaskNum += 1;
         gSPTaskNum &= 1;
+#if defined(__3DS__) && MDKR_ENABLE_ONLINE_BETA
+        sP3dsDispatched = 1;
+#endif
     }
+#if defined(__3DS__) && MDKR_ENABLE_ONLINE_BETA
+    else {
+        sP3dsDispatched = 0;
+    }
+#endif
     if (gDrawFrameTimer) {
         gDrawFrameTimer--;
     }
@@ -2068,7 +2150,11 @@ void main_game_loop(void) {
          * byte-for-byte as before. Wrapped in MDKR_ENABLE_ONLINE_BETA so the OFF
          * build's thread3_main.c.o (anchor 20ed811d) is byte-identical. */
         if (mdkr_rollback_game_runtime_online_input_recoverable()) {
+#ifdef __3DS__
+            p3ds_net_peer_loss_unwind();
+#else
             mdkr_online_session_return_to_room_on_peer_loss();
+#endif
             return;
         }
 #endif
@@ -2091,6 +2177,61 @@ void main_game_loop(void) {
         }
     }
 
+#if defined(__3DS__) && MDKR_ENABLE_ONLINE_BETA
+    {   /* 15/12: la partida en red terminó (fin, un jugador se fue, sin
+         * señal): en vez de cerrar el juego, se vuelve a la pantalla de
+         * título. Mismo orden que "salir de la carrera" del juego original
+         * (unload_level_game + load_menu_with_level_background). */
+        extern int p3ds_net_take_end(void);
+        extern void p3ds_net_shutdown(void);
+        extern void mdkr_online_session_abort_3ds(void);
+        extern LevelHeader *gCurrentLevelHeader;
+        extern int p3ds_net_end_pending(void);
+        /* Solo en una imagen con envío de dibujo (ver sP3dsDispatched). */
+        if ((sP3dsDispatched || gCurrentLevelHeader == NULL) && p3ds_net_end_pending() &&
+            p3ds_net_take_end()) {
+            /* 15/12: esperar el dibujo de ESTA imagen antes de soltar nada.
+             * abort_3ds suelta los modelos de la carrera (rollback level_end)
+             * y el hilo de dibujo todavía los estaba leyendo: salían
+             * "[DL] unknown display-list opcode" y la New se colgaba con el
+             * fondo celeste. Con envío en esta imagen la espera termina sola
+             * (sin envío, gfxtask_wait se quedaba esperando para siempre). */
+            P3DS_WHERE(10);
+            if (sP3dsDispatched) {
+                (void) gfxtask_wait();
+            }
+            P3DS_WHERE(11);
+            mdkr_online_session_abort_3ds();
+            P3DS_WHERE(12);
+            gIsPaused = FALSE;
+            gPostRaceViewPort = FALSE;
+            if (gCurrentLevelHeader != NULL) {
+                unload_level_game();
+            } else {
+                gCurrDisplayList = gDisplayLists[gSPTaskNum];
+                gDPFullSync(gCurrDisplayList++);
+                gSPEndDisplayList(gCurrDisplayList++);
+            }
+            P3DS_WHERE(13);
+            p3ds_net_shutdown();
+            P3DS_WHERE(14);
+            music_change_on();
+            music_voicelimit_change_on();
+            music_stop();
+            music_jingle_stop();
+            sndp_stop_all_looped();
+            gIsLoading = FALSE;
+            P3DS_WHERE(15);
+            load_menu_with_level_background(MENU_TITLE, SPECIAL_MAP_ID_NO_LEVEL, 0);
+            P3DS_WHERE(16);
+            {
+                extern void p3ds_errores_log(const char *fmt, ...);
+                p3ds_errores_log("Red: de vuelta al titulo (envio=%d)", sP3dsDispatched);
+            }
+        }
+    }
+    P3DS_WHERE(20);   /* 19/12 vigía */
+#endif
     switch (gGameMode) {
         case GAMEMODE_INTRO: // Pre-boot screen
             mode_intro();
@@ -2099,7 +2240,7 @@ void main_game_loop(void) {
             mode_menu(logicUpdateRate);
             break;
         case GAMEMODE_INGAME: // In game (Controlling a character)
-#ifdef __3DS__
+#if defined(__3DS__) && (P3DS_LOGS || P3DS_FPS)
         {   /* medidor "juego" (07/12): tiempo de mode_game por imagen */
             extern unsigned long long svcGetSystemTick(void);
             extern unsigned long long g_p3dsModeTk;
@@ -2117,7 +2258,17 @@ void main_game_loop(void) {
         // so this case is unreachable in a normal (beta OFF) build and compiles
         // out entirely there.
         case GAMEMODE_ONLINE_SESSION:
+#if defined(__3DS__) && (P3DS_LOGS || P3DS_FPS)
+        {   /* 19/12: tiempo de las pantallas online (fps.txt, columna juego) */
+            extern unsigned long long svcGetSystemTick(void);
+            extern unsigned long long g_p3dsModeTk;
+            const unsigned long long t0 = svcGetSystemTick();
             mdkr_online_session_tick(logicUpdateRate);
+            g_p3dsModeTk += svcGetSystemTick() - t0;
+        }
+#else
+            mdkr_online_session_tick(logicUpdateRate);
+#endif
             break;
 #endif
         case GAMEMODE_LOCKUP: // EPC (lockup display)
@@ -2139,7 +2290,9 @@ void main_game_loop(void) {
     // This is a good spot to place custom text if you want it to overlay it over ALL the
     // menus & gameplay.
 
+    P3DS_WHERE(21);   /* 19/12 vigía: modos hechos */
     sound_update_queue(logicUpdateRate);
+    P3DS_WHERE(22);
 #ifdef NATIVE_PORT
     workshop_motion_review_render_status();
 #endif
@@ -2189,7 +2342,11 @@ void main_game_loop(void) {
          * 20ed811d) is untouched: the preprocessor strips this block entirely and
          * the offline / OFF abort() path is byte-identical. */
         if (mdkr_rollback_game_runtime_online_input_recoverable()) {
+#ifdef __3DS__
+            p3ds_net_peer_loss_unwind();
+#else
             mdkr_online_session_return_to_room_on_peer_loss();
+#endif
             return;
         }
 #endif
@@ -2202,6 +2359,7 @@ void main_game_loop(void) {
     gDPFullSync(gCurrDisplayList++);
     gSPEndDisplayList(gCurrDisplayList++);
 
+    P3DS_WHERE(23);
     copy_viewports_to_stack();
     if (gDrawFrameTimer != 1) {
         if (gSkipGfxTask == FALSE
@@ -2209,7 +2367,9 @@ void main_game_loop(void) {
             && !elideCatchupRender
 #endif
         ) {
+            P3DS_WHERE(3);
             gScreenStatus = gfxtask_wait();
+            P3DS_WHERE(4);
         }
     } else {
         gDrawFrameTimer = 0;
@@ -2367,6 +2527,12 @@ void unload_level_game(void) {
     presentation_history_retire();
 #endif
     level_free();
+#ifdef __3DS__
+    {   /* 15/12: soltar los objetos guardados del dibujo (ver gfx_pc_dkr.c). */
+        extern void gfx_d3_kc_release_all(void);
+        gfx_d3_kc_release_all();
+    }
+#endif
     transition_begin(&D_800DD3F4);
     reset_particles();
     hud_free();
@@ -2464,6 +2630,15 @@ static void adventure_party_disconnect_block_unpause(s8 was_paused) {
 }
 #endif
 
+#if defined(__3DS__) && (P3DS_LOGS || P3DS_FPS)
+/* 14/12 medidor ">> modo": trozos de mode_game (ver platform_3ds.c). */
+extern unsigned long long svcGetSystemTick(void);
+extern unsigned long long g_p3dsMG[10];
+#define P3T(i, call) do { const unsigned long long p3t0_ = svcGetSystemTick(); call; \
+                          g_p3dsMG[i] += svcGetSystemTick() - p3t0_; } while (0)
+#else
+#define P3T(i, call) call
+#endif
 void mode_game(s32 updateRate) {
     s32 buttonPressedInputs, buttonHeldInputs, i, loadContext, sp3C;
 
@@ -2505,7 +2680,7 @@ void mode_game(s32 updateRate) {
 #endif
     // Update all objects
     if (!is_game_paused()) {
-#ifdef __3DS__
+#if defined(__3DS__) && (P3DS_LOGS || P3DS_FPS)
         {
             extern unsigned long long svcGetSystemTick(void);
             extern unsigned long long g_p3dsObjTk;
@@ -2567,7 +2742,7 @@ void mode_game(s32 updateRate) {
         gIsPaused = FALSE;
     }
     gParticlePtrList_flush();
-    ainode_update();
+    P3T(0, ainode_update());
 #ifdef NATIVE_PORT
     /*
      * TICK ORDERING CONTRACT. hud_tick runs FIRST.
@@ -2595,18 +2770,18 @@ void mode_game(s32 updateRate) {
      *
      * RAW rate, not pause-gated: this group runs while paused today.
      */
-    hud_tick(updateRate);
+    P3T(1, hud_tick(updateRate));
 #ifdef NATIVE_PORT
     workshop_preview_camera_bank_service();
 #endif
     /* The three-player TT spectator camera used to advance from render_scene.
      * It feeds this tick's final sort/LOD/visibility basis, so advance it once
      * from fixed-tick authority before any of those consumers. */
-    scene_tt_camera_tick(updateRate);
+    P3T(2, scene_tt_camera_tick(updateRate));
 #ifdef NATIVE_PORT
     /* Camera obstruction finalizer. It may publish a native presentation
      * sidecar, but never writes Camera/gCameras or logical consumers. */
-    camera_obstruction_tick(updateRate);
+    P3T(2, camera_obstruction_tick(updateRate));
 #endif
     /* The authoritative half of waves_update, hoisted out of
      * render_scene (tracks.c:410) into the tick. Same guard and same pause gate
@@ -2622,19 +2797,19 @@ void mode_game(s32 updateRate) {
      * drawing chose the next tick's collision and RNG order. Placed before
      * obj_animate_tick, mirroring render's own order (the sort ran before the object
      * draw loop that animates). */
-    obj_sort_tick();
+    P3T(3, obj_sort_tick());
     /* Commit the final viewport's collision-visible racer LOD and the visual
      * light phase once per fixed tick; render uses local read-only results. */
-    obj_lod_tick();
+    P3T(3, obj_lod_tick());
     /* Racer visibility -- the "was drawn" timer that
      * gates the AI's steering and its RNG -- evaluated from the logical frusta of
      * every viewport rather than from render admission. */
-    obj_visibility_tick();
+    P3T(3, obj_visibility_tick());
     /* Object animation and obj->curVertData -- the
      * vertex buffer SPHERE COLLISION reads -- hoisted out of render_3d_model
      * (objects.c:4772-4802). Ordered AFTER waves_tick, matching the order
      * render_scene ran them in. */
-    obj_animate_tick();
+    P3T(4, obj_animate_tick());
     /* The fog integrator, plus rain_fog ahead of it in the exact
      * order render_scene ran the pair. gFogData is simulation-read --
      * obj_loop_fogchanger latches on gFogData[].fogChanger, and
@@ -2642,7 +2817,7 @@ void mode_game(s32 updateRate) {
      * save the current fog before slowly_change_fog() fades it -- so the fade
      * has to advance once per TICK, not once per draw. Same pause gate
      * render_scene applied. */
-    fog_tick(is_game_paused() ? 0 : updateRate);
+    P3T(5, fog_tick(is_game_paused() ? 0 : updateRate));
     /*
      * The presentation accumulators -- colour cycles, pulsating lights, the
      * skydome scroll and the particle texture scroll. Same pause gate.
@@ -2651,17 +2826,17 @@ void mode_game(s32 updateRate) {
      * Texture/HUD dice keep the authored RNG stream in original cadence and use
      * the presentation stream in enhanced cadence.
      */
-    scene_presentation_tick(is_game_paused() ? 0 : updateRate);
+    P3T(6, scene_presentation_tick(is_game_paused() ? 0 : updateRate));
     /* Commit opacity, ordinary-object texture animation, weather and HUD RNG in
      * the exact object -> weather -> HUD order the canonical draw owned. */
-    scene_authoritative_render_tick(updateRate);
+    P3T(7, scene_authoritative_render_tick(updateRate));
     /* Hash authoritative state around the render traversal, so a render-side
      * mutation of it is detectable (no-op unless MDKR_RENDER_CENSUS=1). */
     if (!sRollbackResimulating) {
         extern void mdkr_render_census_pre(void);
         extern void mdkr_render_census_post(void);
         mdkr_render_census_pre();
-#ifdef __3DS__
+#if defined(__3DS__) && (P3DS_LOGS || P3DS_FPS)
         {
             extern unsigned long long svcGetSystemTick(void);
             extern unsigned long long g_p3dsSceneTk;
@@ -2680,7 +2855,7 @@ void mode_game(s32 updateRate) {
     render_scene(&gCurrDisplayList, &gGameCurrMatrix, &gGameCurrVertexList, &gGameCurrTriList, updateRate);
 #endif
 #ifdef NATIVE_PORT
-    obj_animation_cadence_tick();
+    P3T(8, obj_animation_cadence_tick());
 #endif
     if (gGameMode == GAMEMODE_INGAME) {
         // Ignore the user's L/R/Z buttons.
@@ -2814,9 +2989,7 @@ void mode_game(s32 updateRate) {
     ) {
         rdp_init(&gCurrDisplayList);
         divider_draw(&gCurrDisplayList);
-        hud_render_general(
-            &gCurrDisplayList, &gGameCurrMatrix, &gGameCurrVertexList,
-            updateRate);
+        P3T(9, hud_render_general( &gCurrDisplayList, &gGameCurrMatrix, &gGameCurrVertexList, updateRate));
         divider_clear_coverage(&gCurrDisplayList);
     }
 #if MDKR_ENABLE_ONLINE_BETA
@@ -3139,6 +3312,7 @@ UNUSED void set_game_mode(s32 changeTo) {
  * Used for every kind of menu that's not ingame.
  */
 void load_menu_with_level_background(s32 menuId, s32 levelId, s32 cutsceneId) {
+    P3DS_WHERE(30);
     alloc_displaylist_heap(PLAYER_ONE);
     gGameMode = GAMEMODE_MENU;
     gRenderMenu = TRUE;
@@ -3158,7 +3332,9 @@ void load_menu_with_level_background(s32 menuId, s32 levelId, s32 cutsceneId) {
     if (menuId == MENU_UNUSED_2 || menuId == MENU_LOGOS || menuId == MENU_TITLE) {
         reset_title_logo_scale();
     }
+    P3DS_WHERE(31);
     menu_init(menuId);
+    P3DS_WHERE(32);
     gGameCurrentEntrance = 0;
 }
 
@@ -3188,7 +3364,7 @@ Vehicle get_level_default_vehicle(void) {
  * Calls level_load() with the same arguments, but also does some other stuff.
  * Used for menus.
  */
-#ifdef __3DS__
+#if defined(__3DS__) && P3DS_LOGS
 /* 08/12: medidor de la carga de menús en la Old (qué parte tarda). */
 extern unsigned long long svcGetSystemTick(void);
 extern void p3ds_tirones_log(const char *fmt, ...);
@@ -3211,19 +3387,26 @@ void load_level_menu(s32 levelId, s32 numberOfPlayers, s32 entranceId, Vehicle v
               ((u32)cutsceneId & 0xFFFFu)));
 #endif
     LM_T(lmA);
+    P3DS_WHERE(40);
     mempool_free_timer(0);
     cam_init();
     load_game_text_table();
     LM_T(lmB);
+    P3DS_WHERE(41);
     level_load(levelId, numberOfPlayers, entranceId, vehicleId, cutsceneId);
+    P3DS_WHERE(42);
     LM_T(lmC);
     hud_init(cam_get_viewport_layout());
+    P3DS_WHERE(43);
     LM_T(lmD);
     init_particle_buffers(4, 4, 110, 48, 32, 0);
+    P3DS_WHERE(44);
     ainode_update();
     osSetTime(0);
     mempool_free_timer(2);
-#ifdef __3DS__
+    P3DS_WHERE(45);
+
+#if defined(__3DS__) && P3DS_LOGS
     {
         LM_T(lmE);
         p3ds_tirones_log("  carga menu %d: inicio=%.0f nivel=%.0f hud=%.0f resto=%.0f ms",
@@ -3240,6 +3423,9 @@ void load_level_menu(s32 levelId, s32 numberOfPlayers, s32 entranceId, Vehicle v
 void unload_level_menu(void) {
     if (!gIsLoading) {
         gIsLoading = TRUE;
+#if defined(__3DS__) && P3DS_LOGS
+        LM_T(udA);
+#endif
         mempool_free_timer(0);
 #ifdef NATIVE_PORT
         /* Same reason as unload_level_game's call; see
@@ -3247,12 +3433,25 @@ void unload_level_menu(void) {
         camera_obstruction_runtime_reset();
         presentation_history_retire();
 #endif
+#if defined(__3DS__) && P3DS_LOGS
+        LM_T(udB);
+#endif
         level_free();
+#if defined(__3DS__) && P3DS_LOGS
+        LM_T(udC);
+#endif
         transition_begin(&D_800DD3F4);
         reset_particles();
         hud_free();
         free_game_text_table();
         mempool_free_timer(2);
+#if defined(__3DS__) && P3DS_LOGS
+        {   /* 19/12: reparto de la descarga (menú TRACKS, Old: 150-195 ms) */
+            LM_T(udD);
+            p3ds_tirones_log("  descarga partes: inicio=%.0f nivel=%.0f resto=%.0f ms",
+                             LM_MS(udA, udB), LM_MS(udB, udC), LM_MS(udC, udD));
+        }
+#endif
     }
     gIsLoading = FALSE;
 }
@@ -3505,10 +3704,12 @@ void mode_menu(s32 updateRate) {
 void load_level_for_menu(s32 levelId, s32 numberOfPlayers, s32 cutsceneId) {
     Vehicle vehicleId;
 
+    P3DS_WHERE(50);
     if (!gIsLoading) {
-#ifdef __3DS__
+#if defined(__3DS__) && P3DS_LOGS
         LM_T(luA);
         unload_level_menu();
+        P3DS_WHERE(51);
         {
             LM_T(luB);
             p3ds_tirones_log("  descarga menu: %.0f ms", LM_MS(luA, luB));

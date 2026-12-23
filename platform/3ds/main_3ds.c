@@ -305,30 +305,7 @@ int main(int argc, char **argv) {
     consoleInit(GFX_BOTTOM, NULL);
     cia_mark("3 consola");
     hidScanInput();
-    {
-        /* Atajo de prueba antiguo (mantener L al abrir): quitado después de
-         * v0.90. El multijugador se usa con el botón táctil "MULTIJUGADOR
-         * INALAMBRICO" del menú de Aventura / Tracks. Para volver a activarlo
-         * al probar: compilar con -DP3DS_NET_TEST_L=1. */
-#ifndef P3DS_NET_TEST_L
-#define P3DS_NET_TEST_L 0
-#endif
-        bool netTest = P3DS_NET_TEST_L && (hidKeysHeld() & KEY_L) != 0;
-        if (!netTest) goto no_net_test;
-    }
-    {
-        extern int p3ds_net_test(void);
-        if (p3ds_net_test()) {
-            /* Carrera en red lista: arrancar el juego (mode_intro entra
-             * directo en la carrera online). */
-            printf("\x1b[2J");
-            goto no_net_test;
-        }
-        s_normalExit = true;
-        gfxExit();
-        return 0;
-    }
-no_net_test:
+    /* 16/12: quitada la prueba de red antigua (mantener L al abrir, net_test_3ds.c). */
     cia_mark("4 despues de la pregunta de red");
 #if P3DS_LOGS
     /* Modo técnico (SELECT al abrir): solo en builds de prueba (LOGS=1).
@@ -342,7 +319,9 @@ no_net_test:
     /* 07/12 (chasquidos): en modo técnico, si existe
      * sdmc:/3ds/dkr/grabar_sonido.txt, se graba el sonido calculado (lo que
      * va al altavoz) en sdmc:/3ds/dkr/sonido.wav (~5 MB por minuto). */
-    if (g_p3dsDebugMode) {
+    /* 19/12: también sin modo técnico (en modo técnico la pantalla de abajo
+     * no muestra la ventana del online). */
+    {
         FILE *gs = fopen("sdmc:/3ds/dkr/grabar_sonido.txt", "r");
         if (gs != NULL) {
             fclose(gs);
@@ -361,7 +340,7 @@ no_net_test:
          * 3DS vieja nivel 3 (objetos 50 %). Cruceta abajo + tocar en modo
          * técnico la cambia. */
         extern int g_d3DrawLevel;
-        g_d3DrawLevel = g_p3dsIsNew3DS ? 1 : 4; /* Old: 40 % (pedido 25/11) */
+        g_d3DrawLevel = g_p3dsIsNew3DS ? 1 : 3; /* 15/12: Old nivel 3 = objetos 52 % (ahora sí se quitan, tracks.c) */
         {   /* 07/12: Old 3DS quita triángulos < 1 px (nivel 2). El nivel 3
              * (< 2 px) hacía ver los karts lejanos más pequeños (2DS). */
             extern int g_d3TinyCull;
@@ -378,7 +357,58 @@ no_net_test:
         }
         {   /* 08/12: Old 3DS, karts de la IA con menos detalle antes (x3). */
             extern float g_p3dsRacerLod;
-            g_p3dsRacerLod = g_p3dsIsNew3DS ? 1.0f : 3.0f;   /* Vanar: x2 y x3 los mejores; x3 = más fps */
+            g_p3dsRacerLod = g_p3dsIsNew3DS ? 1.0f : 2.0f;   /* 14/12 prueba de oro: x2 (antes x3) */
+        }
+        {   /* 14/12: escenario compilado encendido en la Old (2DS: pista
+             * 7,2 → 1,4 ms, sin fallos vistos). R + B + tocar lo cambia. */
+            extern int g_d3SegCompile;
+            g_d3SegCompile = g_p3dsIsNew3DS ? 0 : 1;
+            {   /* Karts compilados (A2.2): encendidos por defecto en Old. */
+                extern int g_d3ObjCompile;
+                g_d3ObjCompile = g_p3dsIsNew3DS ? 0 : 1;
+            }
+            {   /* 15/12 (SIN PROBAR): personajes de la selección de personaje
+                 * también compilados en la Old. R + Izquierda + tocar lo cambia. */
+                extern int g_d3ObjMenu;
+                g_d3ObjMenu = g_p3dsIsNew3DS ? 0 : 1;
+            }
+            {   /* 15/12 (SIN PROBAR): trozos transparentes de la pista también
+                 * compilados en la Old (mundo central tr=6,4 ms). R + Derecha + tocar. */
+                extern int g_d3SegCompileTr;
+                /* 15/12 MEDIDO 2DS: con Taj acercándose sdec 1=9,2 5=7,3 y
+                 * scam cont=5,3 (agua/cascadas que cambian cada imagen):
+                 * se regraba sin parar y bajó a 8,4 fps → APAGADO. */
+                g_d3SegCompileTr = 0;
+            }
+            {   /* 15/12 (SIN PROBAR): objetos guardados enteros también para
+                 * los que no son karts (puertas, ranas...). R + Arriba + tocar. */
+                extern int g_d3KCache;
+                g_d3KCache = g_p3dsIsNew3DS ? 1 : 2;
+            }
+            {   /* 15/12 (SIN PROBAR): no dibujar decorado/objetos del mundo
+                 * fuera de la vista (objects.c). R + Derecha + tocar. */
+                extern int g_p3dsObjCull;
+                g_p3dsObjCull = g_p3dsIsNew3DS ? 0 : 1;
+            }
+            {   /* 14/12 prueba de oro: la Old vuelve a dibujar los adornos que
+                 * se quitaban como en multijugador (objects.c p3ds_old_drop_decor). */
+                extern int g_p3dsOldDecor;
+                g_p3dsOldDecor = 0;
+            }
+            {   /* 14/12: la Old no mide choques de cámara (solo medían; ~2,4 ms). */
+                extern int g_p3dsCamObs;
+                g_p3dsCamObs = 0;
+            }
+            {   /* Medidores finos (krep/kenv/kest...) solo en modo técnico. */
+                extern int g_d3Fine;
+                g_d3Fine = g_p3dsDebugMode;
+            }
+#if P3DS_FPS
+            {   /* make FPS=1: contador de fps visible desde el arranque. */
+                extern int g_p3dsShowFps;
+                g_p3dsShowFps = 1;
+            }
+#endif
         }
     }
     if (g_p3dsIsNew3DS) {
@@ -397,7 +427,7 @@ no_net_test:
     /* Texto de arranque (versión, modo, New/Old 3DS): solo en modo técnico.
      * La detección New/Old se sigue haciendo, pero ya no se muestra. */
     if (g_p3dsDebugMode) {
-        printf("\x1b[33mGolden Balloon 3DS\x1b[0m v0.9.5\n");
+        printf("\x1b[33mGolden Balloon 3DS\x1b[0m v1.0\n");
         printf("Diddy Kong Racing - decomp DavidSM64\n");
         printf("Modo: \x1b[36mtecnico\x1b[0m (consola y medidor)\n");
         printf("Consola: %s\n\n", g_p3dsIsNew3DS

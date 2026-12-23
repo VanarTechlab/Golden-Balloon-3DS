@@ -123,6 +123,9 @@ void mdkr_online_screen_text(s32 x, s32 y, s32 fontId, char *text,
     }
     if (fontId != (s32) ASSET_FONTS_BIGFONT) {
         set_text_colour(0, 0, 0, 255, 180);
+#if defined(__3DS__) && P3DS_LOGS
+        { extern unsigned g_p3dsCntShadow; if (text) g_p3dsCntShadow += (unsigned) strlen(text); }
+#endif
         draw_text(&gCurrDisplayList, x + 1, y + 1, text, align);
     }
     if (authoredFace) {

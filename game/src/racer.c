@@ -6814,6 +6814,17 @@ s32 turn_head_towards_object(Object *obj, Object_Racer *racer, Object *targetObj
         if ((racer->miscAnimCounter & 0x3F) <= 30) {
             racer->headAngleTarget = 0;
         }
+#ifdef __3DS__
+        {   /* 16/12: en red no obligar al rival a mirarnos. Con 2+ humanos
+             * cada uno forzaba la cabeza del otro y quedaba girada hasta ~3 s
+             * (MEDIDO en cabeza.txt). Las dos consolas toman el mismo camino:
+             * no afecta a la sincronía. Fuera de red, como el original. */
+            extern int g_p3dsNetMatch;
+            if (g_p3dsNetMatch) {
+                return TRUE;
+            }
+        }
+#endif
         racer = targetObj->racer;
         intendedAngle = arctan2_f(diffX, diffZ) - (obj->trans.rotation.y_rotation & 0xFFFF);
         WRAP(intendedAngle, -0x8000, 0x8000);
@@ -9840,6 +9851,35 @@ s32 timetrial_load_player_ghost(s32 controllerID, s32 mapId, s16 arg2, s16 *char
 #endif
     return cpakStatus;
 }
+
+#ifdef __3DS__
+/* 20/12 RIVALS: fantasma de un rival (tarjeta recibida por LOCAL/ONLINE,
+ * platform/3ds/rivals_3ds.c). Si el jugador eligió uno para esta pista y
+ * vehículo, se pone en el hueco de reproducción en lugar del propio.
+ * 1 = cargado. g_p3dsRivalActive = 1 mientras la carrera es contra él (no se
+ * ofrece guardar el fantasma: no debe pisar el propio). */
+extern int p3ds_rival_ghost(int level, int vehicle, const unsigned char **payload, unsigned *len);
+s32 g_p3dsRivalActive;
+s32 g_p3dsRivalTime;     /* tiempo del fantasma del rival (imágenes, 60 = 1 s) */
+s32 g_p3dsRivalResult;   /* al terminar: 0 nada, 1 le ganaste, 2 ganó el rival */
+s32 g_p3dsRivalDiff;     /* diferencia en imágenes */
+s32 p3ds_tt_load_rival(s32 mapId, s16 vehicle, s16 *characterID, s16 *time) {
+    const unsigned char *p = NULL;
+    unsigned len = 0;
+    s32 nodeID, n;
+    if (gGhostData[0] == NULL || !p3ds_rival_ghost(mapId, vehicle, &p, &len) || p == NULL || len < 8) return 0;
+    n = (s16) (p[6] | (p[7] << 8));
+    if (n <= 0 || n > MAX_NUMBER_OF_GHOST_NODES || 8u + (unsigned) n * sizeof(GhostNode) > len) return 0;
+    nodeID = (gCurrentGhostIndex + 1) & 1;
+    memcpy(gGhostData[nodeID], p + 8, (size_t) n * sizeof(GhostNode));
+    gGhostNodeCount[nodeID] = n;
+    gGhostMapID = mapId;
+    *characterID = p[2];
+    *time = (s16) (p[4] | (p[5] << 8));
+    g_p3dsRivalTime = *time;
+    return 1;
+}
+#endif
 
 /**
  * Loads T.T. ghost node data into gGhostData[GHOST_STAFF].

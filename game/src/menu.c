@@ -5007,6 +5007,11 @@ void func_80083098(f32 updateRateF) {
  * Load the title textures and reset player allocation.
  * Set the current level and demo.
  */
+#if defined(__3DS__) && MDKR_ENABLE_ONLINE_BETA
+static void p3ds_netui_title_render(void);  /* 19/12: más abajo (P3DS_LOCAL_BTN) */
+static void p3ds_netui_title_release(void);
+#endif
+
 void menu_title_screen_init(void) {
     s32 i;
     s32 numberOfPlayers;
@@ -5152,6 +5157,9 @@ s32 menu_title_screen_loop(s32 updateRate) {
     }
     if (gMenuDelay < 20) {
         render_title_screen(updateRate, updateRateF);
+#if defined(__3DS__) && MDKR_ENABLE_ONLINE_BETA
+        p3ds_netui_title_render();   /* 19/12 */
+#endif
     }
     if (gMenuDelay) {
         gMenuDelay += updateRate;
@@ -5303,6 +5311,9 @@ s32 menu_title_screen_loop(s32 updateRate) {
  * Unloads the title screen logo and sets all audio back to default.
  */
 void titlescreen_free(void) {
+#if defined(__3DS__) && MDKR_ENABLE_ONLINE_BETA
+    p3ds_netui_title_release();   /* 19/12 */
+#endif
     menu_assetgroup_free(sGameTitleTileTextures);
     music_voicelimit_set(16);
     cam_shake_on();
@@ -11134,6 +11145,312 @@ void caution_free(void) {
 #endif
 }
 
+#if defined(__3DS__) && MDKR_ENABLE_ONLINE_BETA
+/* 15/12: botón "3DS LOCAL" (multijugador inalámbrico) en el menú de modos,
+ * con la misma tabla de madera que ADVENTURE / TRACKS. Al pulsar A se abre
+ * la ventana inalámbrica en la pantalla de abajo (net_match_3ds.c). */
+#define P3DS_LOCAL_BTN 1
+static MenuElement sP3dsGameSelElems[12];
+static char sP3dsLocalText[] = "MULTIPLAYER"; /* 15/12: en inglés como el resto del juego */ /* 15/12: antes "3DS LOCAL" (la BIGFONT no tiene el 3) */
+static s32 sP3dsLocalIdx = -1; /* índice del botón 3DS LOCAL (-1 = no hay) */
+extern int p3ds_net_open_local(void);
+#define P3DS_GS_LAST (sP3dsLocalIdx >= 0 ? sP3dsLocalIdx : gMenuStage)
+
+/* 19/12: el menú multijugador de la pantalla de abajo se dibuja con la
+ * madera y la letra del juego (como ADVENTURE / TRACKS). Las posiciones
+ * vienen de g_p3dsNetUi (net_match_3ds.c), en píxeles de la pantalla de
+ * abajo (320x240), que con la marca 0x21 son los mismos del juego. */
+#include "../../platform/3ds/netui_3ds.h"
+#define P3DS_NU_ELEMS (P3DS_NETUI_MAX_LINE * 2 + P3DS_NETUI_MAX_BTN * 3 + 1)
+static MenuElement sP3dsNuElems[P3DS_NU_ELEMS];
+static char sP3dsNuLine[P3DS_NETUI_MAX_LINE][36];
+static char sP3dsNuBtn[P3DS_NETUI_MAX_BTN][24];
+
+/* La BIGFONT solo tiene letras: con números u otros signos, FUNFONT. */
+static s32 p3ds_nu_bigfont_ok(const char *t) {
+    for (; *t; t++) {
+        if (!((*t >= 'A' && *t <= 'Z') || *t == ' ')) return FALSE;
+    }
+    return TRUE;
+}
+
+static s32 p3ds_nu_font(char *t, s32 maxW, s32 allowBig) {
+    if (allowBig && p3ds_nu_bigfont_ok(t) && get_text_width(t, 0, ASSET_FONTS_BIGFONT) <= maxW) {
+        return ASSET_FONTS_BIGFONT;
+    }
+    if (get_text_width(t, 0, ASSET_FONTS_FUNFONT) <= maxW) return ASSET_FONTS_FUNFONT;
+    return ASSET_FONTS_SMALLFONT;
+}
+
+static void p3ds_nu_text(MenuElement *e, s32 x, s32 y, char *t, s32 font, s32 shadow) {
+    e->left = e->center = e->right = (s16) x;
+    e->top = e->middle = e->bottom = (s16) y;
+    if (shadow) {
+        e->filterRed = e->filterGreen = e->filterBlue = 0;
+        e->filterBlendFactor = 255;
+        e->opacity = 128;
+    } else {
+        e->filterRed = e->filterGreen = e->filterBlue = 255;
+        e->filterBlendFactor = 0;
+        e->opacity = 255;
+    }
+    e->textFont = (u8) font;
+    e->textAlignFlags = 12; /* centrado en X e Y */
+    e->elementType = 0;
+    e->t.asciiText = t;
+    e->details.background.backgroundRed = 0;
+    e->details.background.backgroundGreen = 0;
+    e->details.background.backgroundBlue = 0;
+    e->details.background.backgroundAlpha = 0;
+}
+
+/* Como func_80080BC8, pero solo las tablas [from, to) y sin vaciar la
+ * lista: así unas van a la pantalla de arriba y otras a la de abajo. */
+static void p3ds_panels_emit(Gfx **dList, s32 from, s32 to) {
+    s32 i, mode = -1;
+    TextureHeader *tex, *lastTex = NULL;
+    if (from >= to) return;
+    gSPDisplayList((*dList)++, &dMenuHudSettings);
+    for (i = from; i < to; i++) {
+        if (!gMenuGeometry[i].unk18[gMenuTrisFlip]) {
+            tex = gMenuGeometry[i].texture[gMenuTrisFlip];
+            if (tex != NULL) {
+                if (mode != 1) {
+                    mode = 1;
+                    gDkrDmaDisplayList((*dList)++, OS_K0_TO_PHYSICAL(&dMenuHudDrawModes[1]), 2);
+                }
+                if (lastTex != tex) {
+                    gDkrDmaDisplayList((*dList)++, OS_K0_TOKEN_TO_PHYSICAL(tex->cmd), tex->numberOfCommands);
+                    lastTex = tex;
+                }
+            } else if (mode != 0) {
+                mode = 0;
+                gDkrDmaDisplayList((*dList)++, OS_K0_TO_PHYSICAL(&dMenuHudDrawModes[0]), 2);
+            }
+            gDPPipeSync((*dList)++);
+            gSPVertexDKR((*dList)++, OS_K0_TO_PHYSICAL(gMenuGeometry[i].vertices[gMenuTrisFlip]), 20, 0);
+            gSPPolygon((*dList)++, OS_K0_TO_PHYSICAL(gMenuGeometry[i].triangles[gMenuTrisFlip]), 10, mode);
+        }
+    }
+    rendermode_reset(dList);
+}
+
+/* 19/12: agrandar un texto de letra mediana/pequeña (los números): la
+ * marca 0x3D5D(cy)(z*10) hace que el renderer lo amplíe z veces alrededor
+ * de la fila cy. z*10 = 10 -> tamaño normal. */
+extern FontData *gFonts;
+/* Alto de la letra (px del juego); 0 = no se sabe. */
+static s32 p3ds_nu_font_h(s32 font) {
+    if (gFonts == NULL) return 0;
+    return gFonts[font].charHeight;
+}
+
+static s32 p3ds_nu_zoom10(char *t, s32 font, s32 maxW, s32 cap10) {
+    s32 w, z;
+    if (font == ASSET_FONTS_BIGFONT) return 10;
+    w = get_text_width(t, 0, font);
+    if (w <= 0) return 10;
+    z = (maxW * 10) / w;
+    if (z > cap10) z = cap10;
+    if (z < 10) z = 10;
+    return z;
+}
+
+/* Dibuja un texto (y su sombra si la tiene) con su zoom alrededor de (cx, cy).
+ * cx = SCREEN_WIDTH_HALF para textos centrados, el borde izquierdo si no. */
+static void p3ds_nu_draw_text_at(MenuElement *e, s32 count, s32 cx, s32 cy, s32 z10);
+static void p3ds_nu_draw_text(MenuElement *e, s32 count, s32 cy, s32 z10) {
+    p3ds_nu_draw_text_at(e, count, SCREEN_WIDTH_HALF, cy, z10);
+}
+static void p3ds_nu_draw_text_at(MenuElement *e, s32 count, s32 cx, s32 cy, s32 z10) {
+    MenuElement list[3];
+    s32 k;
+    for (k = 0; k < count; k++) list[k] = e[k];
+    memset(&list[count], 0, sizeof(list[count]));
+    if (cy < 0) cy = 0;
+    if (cy > 255) cy = 255;
+    if (z10 > 10) {
+        if (cx < 0) cx = 0;
+        gDPNoOpTag(sMenuCurrDisplayList++, 0x3D590000u | (u32) cx);   /* centro X del zoom */
+        gDPNoOpTag(sMenuCurrDisplayList++, 0x3D5D0000u | ((u32) cy << 8) | (u32) z10);
+    }
+    draw_menu_elements(1, list, 1.0f);
+    if (z10 > 10) gDPNoOpTag(sMenuCurrDisplayList++, 0x3D5D0000u | ((u32) cy << 8) | 10u);
+}
+
+/* 20/12 RIVALS: título con la letra amarilla grande (BIGFONT, la de GAME
+ * SELECT). La BIGFONT solo tiene letras: los trozos con números o signos van
+ * con la FUNFONT un poco ampliada y teñida de amarillo, uno tras otro.
+ * FALSE = no cabe (el llamador lo dibuja como siempre). */
+#define P3DS_NU_RUNS 12
+static char sP3dsNuRun[P3DS_NU_RUNS][36];
+static s32 p3ds_nu_title_mixed(const char *t, s32 cy) {
+    s32 font[P3DS_NU_RUNS], w[P3DS_NU_RUNS], z[P3DS_NU_RUNS];
+    s32 nr = 0, k, total = 0, x;
+    MenuElement txt[2];
+    while (*t && nr < P3DS_NU_RUNS) {
+        const s32 big = (*t >= 'A' && *t <= 'Z') || *t == ' ';
+        s32 j = 0;
+        while (*t && j < 35 && (((*t >= 'A' && *t <= 'Z') || *t == ' ') ? 1 : 0) == big) sP3dsNuRun[nr][j++] = *t++;
+        sP3dsNuRun[nr][j] = '\0';
+        font[nr] = big ? ASSET_FONTS_BIGFONT : ASSET_FONTS_FUNFONT;
+        z[nr] = big ? 10 : 13;
+        w[nr] = (get_text_width(sP3dsNuRun[nr], 0, font[nr]) * z[nr]) / 10;
+        total += w[nr];
+        nr++;
+    }
+    if (*t || total <= 0 || total > 304) return FALSE;
+    x = SCREEN_WIDTH_HALF - total / 2;
+    for (k = 0; k < nr; k++) {
+        p3ds_nu_text(&txt[0], x + 1, cy + 2, sP3dsNuRun[k], font[k], TRUE);
+        p3ds_nu_text(&txt[1], x, cy, sP3dsNuRun[k], font[k], FALSE);
+        txt[0].textAlignFlags = ALIGN_MIDDLE_LEFT;
+        txt[1].textAlignFlags = ALIGN_MIDDLE_LEFT;
+        if (font[k] != ASSET_FONTS_BIGFONT) {   /* amarillo como la BIGFONT */
+            txt[1].filterRed = 255; txt[1].filterGreen = 224; txt[1].filterBlue = 48;
+            txt[1].filterBlendFactor = 200;
+        }
+        p3ds_nu_draw_text_at(txt, 2, x, cy, z[k]);
+        x += w[k];
+    }
+    return TRUE;
+}
+
+/* Devuelve TRUE si dibujó (entonces ya se vaciaron las tablas). */
+static s32 p3ds_netui_render_game(void) {
+    const P3dsNetUi *u = &g_p3dsNetUi;
+    MenuElement *e = sP3dsNuElems;
+    MenuElement txt[2];
+    s32 i, nl, nb, topCount, font, z10;
+    if (!u->visible || !u->modal) return FALSE;
+    if (gMenuAssets[TEXTURE_SURFACE_BUTTON_WOOD] == NULL || gMenuGeometry == NULL) return FALSE;
+    nl = u->nline;
+    if (nl > P3DS_NETUI_MAX_LINE) nl = P3DS_NETUI_MAX_LINE;
+    nb = u->nbtn;
+    if (nb > P3DS_NETUI_MAX_BTN) nb = P3DS_NETUI_MAX_BTN;
+    topCount = gWoodPanelCount;
+    if (topCount + nb > gWoodPanelAllocCount) nb = gWoodPanelAllocCount - topCount;
+    if (nb < 0) nb = 0;
+
+    /* 1) Tablas de madera (solo se apuntan; se dibujan al final). */
+    for (i = 0; i < nb; i++) {
+        const P3dsUiButton *b = &u->btn[i];
+        e->left = e->center = e->right = (s16) (b->x - SCREEN_WIDTH_HALF);
+        e->top = e->middle = e->bottom = (s16) (121 - b->y);
+        e->filterRed = 176; e->filterGreen = 224; e->filterBlue = 192;
+        if (i == u->sel) {   /* 19/12: el elegido con el mando, en dorado */
+            e->filterRed = 255; e->filterGreen = 232; e->filterBlue = 96;
+        }
+        e->filterBlendFactor = 255; e->opacity = 255;
+        e->textFont = ASSET_FONTS_FUNFONT; e->textAlignFlags = 0; e->elementType = 7;
+        e->t.texture = gMenuAssets[TEXTURE_SURFACE_BUTTON_WOOD];
+        e->details.texture.width = b->w;
+        e->details.texture.height = b->h;
+        e->details.texture.borderWidth = 4;
+        e->details.texture.borderHeight = 4;
+        e++;
+    }
+    memset(e, 0, sizeof(*e));
+
+    p3ds_panels_emit(&sMenuCurrDisplayList, 0, topCount);      /* tablas de arriba */
+    gDPNoOpTag(sMenuCurrDisplayList++, 0x3D5B0021u);            /* -> pantalla de abajo */
+    if (nb > 0) draw_menu_elements(1, sP3dsNuElems, 1.0f);
+
+    /* 2) Textos: título con la letra grande y sombra, como "GAME SELECT".
+     * Los de letra mediana (con números) se agrandan hasta llenar el ancho. */
+    for (i = 0; i < nl; i++) {
+        s32 cy = 21 + i * 22 + (i > 0 ? u->lineGap : 0);   /* 19/12: lineGap */
+        memcpy(sP3dsNuLine[i], u->line[i], sizeof(sP3dsNuLine[i]));
+        sP3dsNuLine[i][sizeof(sP3dsNuLine[i]) - 1] = '\0';
+        if (u->compact && i > 0) {
+            /* RIVALS: tarjeta con líneas a la izquierda, cada 13 px, sin
+             * pasar por debajo del retrato (x 250). */
+            const s32 left = 12, maxW = u->pic != NULL ? 232 : 296;
+            const s32 step = u->lineStep > 0 ? u->lineStep : 13;   /* 20/12 */
+            const s32 wantH = u->lineH > 0 ? u->lineH : 12;
+            const s32 capMax = u->lineH > 0 ? 20 : 15;
+            s32 fh, cap;
+            cy = (u->lineTop > 0 ? u->lineTop : 34) + (i - 1) * step + step / 2 - 1;
+            font = p3ds_nu_font(sP3dsNuLine[i], maxW, FALSE);
+            fh = p3ds_nu_font_h(font);
+            cap = (fh > 0) ? (wantH * 10) / fh : 13;
+            if (cap > capMax) cap = capMax;
+            z10 = p3ds_nu_zoom10(sP3dsNuLine[i], font, maxW, cap);
+            p3ds_nu_text(&txt[0], left + 1, cy + 1, sP3dsNuLine[i], font, TRUE);
+            p3ds_nu_text(&txt[1], left, cy, sP3dsNuLine[i], font, FALSE);
+            txt[0].textAlignFlags = ALIGN_MIDDLE_LEFT;
+            txt[1].textAlignFlags = ALIGN_MIDDLE_LEFT;
+            p3ds_nu_draw_text_at(txt, 2, left, cy, z10);
+            continue;
+        }
+        if (i == 0 && u->titleBig && p3ds_nu_title_mixed(sP3dsNuLine[0], cy)) continue;   /* 20/12 */
+        font = p3ds_nu_font(sP3dsNuLine[i], 300, i == 0 && !u->titleFun);
+        z10 = p3ds_nu_zoom10(sP3dsNuLine[i], font, 300, 17);
+        p3ds_nu_text(&txt[0], SCREEN_WIDTH_HALF + 1, cy + 2, sP3dsNuLine[i], font, TRUE);
+        p3ds_nu_text(&txt[1], SCREEN_WIDTH_HALF, cy, sP3dsNuLine[i], font, FALSE);
+        p3ds_nu_draw_text(txt, 2, cy, z10);
+    }
+    for (i = 0; i < nb; i++) {
+        const P3dsUiButton *b = &u->btn[i];
+        s32 cy = b->y + b->h / 2;
+        memcpy(sP3dsNuBtn[i], b->text, sizeof(sP3dsNuBtn[i]));
+        sP3dsNuBtn[i][sizeof(sP3dsNuBtn[i]) - 1] = '\0';
+        {
+            /* La letra grande solo si cabe de alto (tablas de 26 px del
+             * de RIVALS: no); el zoom tampoco pasa del alto de la tabla. */
+            const s32 bigH = p3ds_nu_font_h(ASSET_FONTS_BIGFONT);
+            s32 fh, cap = 18;
+            font = p3ds_nu_font(sP3dsNuBtn[i], b->w - 16, bigH > 0 && bigH <= b->h - 6);
+            fh = p3ds_nu_font_h(font);
+            if (fh > 0 && (b->h - 8) * 10 / fh < cap) cap = (b->h - 8) * 10 / fh;
+            z10 = p3ds_nu_zoom10(sP3dsNuBtn[i], font, b->w - 16, cap);
+        }
+        p3ds_nu_text(&txt[0], b->x + b->w / 2, cy, sP3dsNuBtn[i], font, FALSE);
+        p3ds_nu_draw_text(txt, 1, cy, z10);
+    }
+
+    /* 3) Las tablas de abajo, y vuelta a la pantalla de arriba. */
+    p3ds_panels_emit(&sMenuCurrDisplayList, topCount, gWoodPanelCount);
+    gDPNoOpTag(sMenuCurrDisplayList++, 0x3D5B0000u);
+    menu_geometry_end();
+    return TRUE;
+}
+
+/* 19/12: en la pantalla de título ("ONLINE GAME ENDED") no hay tablas ni
+ * madera cargadas: se cargan mientras la ventana está abierta y se sueltan
+ * al cerrarla o al salir del título. Solo se suelta lo que cargamos aquí. */
+static void *sP3dsTitleGeo = NULL;   /* bloque de tablas que pedimos */
+static s32 sP3dsTitleTex = FALSE;    /* cargamos la madera */
+static void p3ds_netui_title_release(void) {
+    if (sP3dsTitleGeo != NULL && (void *) gWoodPanelTriangles[0] == sP3dsTitleGeo) {
+        menu_button_free();
+    }
+    sP3dsTitleGeo = NULL;
+    if (sP3dsTitleTex) {
+        menu_asset_free(TEXTURE_SURFACE_BUTTON_WOOD);
+        sP3dsTitleTex = FALSE;
+    }
+}
+static void p3ds_netui_title_render(void) {
+    const P3dsNetUi *u = &g_p3dsNetUi;
+    if (!u->visible || !u->modal) {
+        p3ds_netui_title_release();
+        return;
+    }
+    if (*gAssetsMenuElementIds == NULL || !gMenuAssetActive[TEXTURE_SURFACE_BUTTON_WOOD]) {
+        menu_asset_load(TEXTURE_SURFACE_BUTTON_WOOD);
+        sP3dsTitleTex = TRUE;
+    }
+    if (gMenuGeometry == NULL) {
+        func_8007FFEC(P3DS_NETUI_MAX_BTN);
+        sP3dsTitleGeo = (void *) gWoodPanelTriangles[0];
+    }
+    (void) p3ds_netui_render_game();
+}
+#else
+#define P3DS_GS_LAST gMenuStage
+#endif
+
 /**
  * Initialises the selection menu that contains the options for adventure one, two and tracks mode.
  * Loads all save file data to determine whether to show adventure two.
@@ -11150,7 +11467,14 @@ void menu_game_select_init(void) {
     set_ghost_none();
     gOpacityDecayTimer = 1;
     menu_asset_load(67);
+#ifdef P3DS_LOCAL_BTN
+    /* 15/12: espacio para 4 tablas (3 del juego + "3DS LOCAL"). Con 3
+     * (lo del juego) la 4.a escribía fuera y la consola se colgaba. */
+    /* 19/12: + las tablas del menú multijugador de la pantalla de abajo. */
+    func_8007FFEC(4 + P3DS_NETUI_MAX_BTN);
+#else
     func_8007FFEC(3);
+#endif
 #if REGION != REGION_JP
     load_font(ASSET_FONTS_BIGFONT);
 #endif
@@ -11177,6 +11501,48 @@ void menu_game_select_init(void) {
         // Fakematch? What's the (i ^ 0)?
         gGameSelectElements[((i ^ 0) * 2) + 2].t.texture = gMenuAssets[TEXTURE_SURFACE_BUTTON_WOOD];
     }
+#ifdef P3DS_LOCAL_BTN
+    {
+        /* Copia de la tabla del juego + una tabla más ("3DS LOCAL").
+         * 3 botones: mismas posiciones del juego (104, 152) + 200.
+         * 4 botones (con Adventure Two): un poco más juntos y bajos (40). */
+        static const MenuElement kZero = { 0 };
+        const s32 nb = gMenuStage + 1;
+        const s32 tot = nb + 1;
+        s32 k, y0, step, h;
+        for (k = 0; k < 2 + 2 * nb; k++) {
+            sP3dsGameSelElems[k] = gGameSelectElements[k];
+        }
+        sP3dsGameSelElems[2 + 2 * nb] = gGameSelectElements[2 * nb];
+        sP3dsGameSelElems[3 + 2 * nb] = gGameSelectElements[2 * nb + 1];
+        sP3dsGameSelElems[3 + 2 * nb].t.asciiText = sP3dsLocalText;
+        sP3dsGameSelElems[4 + 2 * nb] = kZero;
+        if (tot <= 3) {
+            y0 = 104; step = 48; h = 44;
+        } else {
+            y0 = 80; step = 42; h = 40;
+        }
+        for (k = 0; k < tot; k++) {
+            MenuElement *tex = &sP3dsGameSelElems[2 + 2 * k];
+            MenuElement *txt = tex + 1;
+            const s16 ty = (s16) (y0 + step * k);
+            /* La tabla se dibuja con Y hacia arriba desde el centro (120):
+             * en el juego, tabla = 121 - texto + alto/2 (104 -> 39 con 44). */
+            const s16 texY = (s16) (121 - ty + h / 2);
+            tex->top = tex->middle = tex->bottom = texY;
+            tex->details.texture.height = h;
+            /* "MULTIJUGADOR" no cabe en 192: todas las tablas a 224 de ancho
+             * (el ancho que usa el juego con Adventure Two). */
+            if (tex->details.texture.width < 224) {
+                tex->details.texture.width = 224;
+                tex->left = tex->center = tex->right = -112;
+            }
+            txt->top = txt->middle = txt->bottom = ty;
+        }
+        gGameSelectElements = sP3dsGameSelElems;
+        sP3dsLocalIdx = nb;
+    }
+#endif
 #if REGION == REGION_JP
     func_800C663C_C723C();
 #endif
@@ -11197,7 +11563,7 @@ void gameselect_render(UNUSED s32 updateRate) {
         }
         mtx_ortho(&sMenuCurrDisplayList, &sMenuCurrHudMat);
 
-        for (i = 0; i <= gMenuStage; i++) {
+        for (i = 0; i <= P3DS_GS_LAST; i++) {
             filterBlendFactor = 0;
             if (i == gMenuCurIndex) {
                 filterBlendFactor = fade;
@@ -11215,6 +11581,9 @@ void gameselect_render(UNUSED s32 updateRate) {
         }
 
         draw_menu_elements(1, gGameSelectElements, 1.0f);
+#ifdef P3DS_LOCAL_BTN
+        if (!p3ds_netui_render_game())
+#endif
         func_80080BC8(&sMenuCurrDisplayList);
     }
 }
@@ -11284,6 +11653,14 @@ s32 menu_game_select_loop(s32 updateRate) {
                 playerInputs |= input_pressed(1);
                 playerYDir += gControllersYAxisDirection[1];
             }
+#ifdef P3DS_LOCAL_BTN
+            if ((playerInputs & (A_BUTTON | START_BUTTON)) && gMenuCurIndex == sP3dsLocalIdx) {
+                /* No se sale del menú: se abre la ventana de abajo, que
+                 * bloquea los botones del menú hasta que se cierre. */
+                sound_play(SOUND_SELECT2, NULL);
+                (void) p3ds_net_open_local();
+            } else
+#endif
             if (playerInputs & (A_BUTTON | START_BUTTON)) {
                 if (gMenuCurIndex == gMenuStage) {
                     music_fade(-128);
@@ -11296,7 +11673,7 @@ s32 menu_game_select_loop(s32 updateRate) {
                 gMenuDelay = -1;
             } else {
                 if (playerYDir < 0) {
-                    if (gMenuCurIndex < gMenuStage) {
+                    if (gMenuCurIndex < P3DS_GS_LAST) {
                         gMenuCurIndex++;
                         sound_play(SOUND_MENU_PICK2, NULL);
                     }

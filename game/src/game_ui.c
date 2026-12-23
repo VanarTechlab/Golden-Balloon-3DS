@@ -1286,6 +1286,33 @@ static void hud_render_taj_identity(const Object_Racer *racer) {
     draw_text(&gHudDL, x, y, label, ALIGN_MIDDLE_CENTER);
 }
 
+#ifdef __3DS__
+/* 20/12 RIVALS: al terminar un Time Trial contra el fantasma de un rival,
+ * "YOU BEAT <NOMBRE>!" o "<NOMBRE> WINS" y la diferencia, bajo el FINISH. */
+extern s32 g_p3dsRivalResult, g_p3dsRivalDiff;
+extern const char *p3ds_rival_name(void);
+static void hud_render_rival_result(void) {
+    static char line1[40], line2[24];
+    s32 x = SCREEN_WIDTH_HALF;
+    const s32 d = g_p3dsRivalDiff;
+    if (g_p3dsRivalResult == 0 || gHUDNumPlayers > 1) return;
+    x += (s32) hud_widescreen_offset(MDKR_HUD_ANCHOR_RIGHT);
+    if (g_p3dsRivalResult == 1) snprintf(line1, sizeof(line1), "YOU BEAT %s!", p3ds_rival_name());
+    else snprintf(line1, sizeof(line1), "%s WINS", p3ds_rival_name());
+    snprintf(line2, sizeof(line2), "BY %d:%02d.%02d", d / 3600, (d / 60) % 60, (d % 60) * 100 / 60);
+    set_text_font(ASSET_FONTS_FUNFONT);
+    set_text_background_colour(0, 0, 0, 0);
+    set_text_colour(0, 0, 0, 255, 180);
+    draw_text(&gHudDL, x + 1, 171, line1, ALIGN_MIDDLE_CENTER);
+    draw_text(&gHudDL, x + 1, 189, line2, ALIGN_MIDDLE_CENTER);
+    if (g_p3dsRivalResult == 1) set_text_colour(255, 224, 96, 0, 255);   /* amarillo */
+    else set_text_colour(255, 140, 120, 0, 255);                       /* rojizo */
+    draw_text(&gHudDL, x, 170, line1, ALIGN_MIDDLE_CENTER);
+    set_text_colour(255, 255, 255, 0, 235);
+    draw_text(&gHudDL, x, 188, line2, ALIGN_MIDDLE_CENTER);
+}
+#endif
+
 /* Retail HUD portraits have no bonus-character frames. Keep donor identity
  * out of challenge and two-player Adventure UI by drawing the same native
  * portraits used by Rankings at the authored anchor. Presentation-only. */
@@ -2129,7 +2156,13 @@ static void hud_race_start_authoritative_tick(s32 countdown,
         go->raceStartGo.musicStartTimer[viewport] += updateRate;
         if (go->raceStartGo.musicStartTimer[viewport] >= 60) {
             if (gRaceStartShowHudStep == 4) {
+#if defined(__3DS__) && MDKR_ENABLE_ONLINE_BETA
+                /* 16/12: como la N64, sin música con pantalla partida en 3-4;
+                 * pero en red cada consola tiene una sola vista: con música. */
+                if (cam_get_output_viewport_layout() > TWO_PLAYERS) {
+#else
                 if (cam_get_viewport_layout() > TWO_PLAYERS) {
+#endif
                     music_play(SEQUENCE_NONE);
                     MDKR_TRACE("hud_authority: viewport=%d action=race_music_mute",
                                viewport);
@@ -2309,6 +2342,10 @@ void hud_audio_update(s32 updateRate) {
 /**
  * In a race, render all of the race related HUD.
  */
+#if defined(NATIVE_PORT) && defined(__3DS__)
+static void hud3ds_ranks(Object_Racer *me);   /* 20/12, definida más abajo */
+#endif
+
 void hud_main_race(s32 countdown, Object *obj, s32 updateRate) {
     Object_Racer *racer = obj->racer;
 
@@ -2331,6 +2368,9 @@ void hud_main_race(s32 countdown, Object *obj, s32 updateRate) {
     }
 
     hud_weapon(obj, updateRate);
+#if defined(NATIVE_PORT) && defined(__3DS__)
+    hud3ds_ranks(racer);   /* 20/12: posiciones en la pantalla de abajo */
+#endif
     cam_set_sprite_anim_mode(SPRITE_ANIM_NORMALIZED);
 }
 
@@ -2826,9 +2866,85 @@ void hud_main_taj(s32 countdown, Object *obj, s32 updateRate) {
 #define HUD3DS_SECTION_BALLOON 0x09u /* icono de globo del panel */
 #define HUD3DS_SECTION_BALNUM  0x0Bu /* número de globos del panel */
 #define HUD3DS_SECTION_STATUS  0x0Du /* panel de estado de T.T. (New 3DS) */
+#define HUD3DS_SECTION_RANKS   0x0Fu /* 20/12: posiciones de los corredores */
 static s32 hud3ds_bottom_active(void);
 static void hud3ds_bottom_screen(u32 section);
 static void hud3ds_adventure_text(void);
+#endif
+
+#if defined(NATIVE_PORT) && defined(__3DS__)
+/*
+ * 20/12 (Vanar): posiciones de los corredores en la pantalla de abajo, en una
+ * columna a la izquierda: número de posición + retrato pequeño (los del HUD de
+ * los desafíos). El número propio va en amarillo. gfx_citro3d.c coloca la
+ * sección (SEC_RANKS) y aparta un poco el objeto.
+ * g_p3dsRanksMax: -1 = automático (New 3DS todos, Old 3DS 4), 0 = todos,
+ * N = solo N filas (los N-1 primeros y el propio, o los N primeros si uno ya
+ * está entre ellos).
+ * MEDIDO 20/12 (2DS, Walrus Cove, resto de carrera): con 8 filas 21,9-22,7 ->
+ * 19,7 fps (dibujo +4,5 ms, +21 dibujos, +13 letras) => en la Old solo 4.
+ */
+s32 g_p3dsRanksMax = -1;
+extern int g_p3dsIsNew3DS;
+static void hud3ds_ranks(Object_Racer *me) {
+    static char sNum[8][3];
+    Object **racers;
+    Object_Racer *byPos[8];
+    HudElement *pe, saved;
+    s32 n = 0, i, rows, myPos, row;
+    if (!hud3ds_bottom_active() || gHUDNumPlayers != ONE_PLAYER /* en red no (Vanar) */ ||
+        me == NULL || me->raceFinished || is_in_time_trial() ||
+        gHudLevelHeader->race_type != RACETYPE_DEFAULT) {
+        return;
+    }
+    racers = get_racer_objects(&n);
+    if (racers == NULL || n < 2) return;
+    if (n > 8) n = 8;
+    for (i = 0; i < 8; i++) byPos[i] = NULL;
+    for (i = 0; i < n; i++) {
+        Object_Racer *r = (racers[i] != NULL) ? racers[i]->racer : NULL;
+        if (r != NULL && r->racePosition >= 1 && r->racePosition <= n && byPos[r->racePosition - 1] == NULL) {
+            byPos[r->racePosition - 1] = r;
+        }
+    }
+    myPos = me->racePosition;
+    rows = n;
+    {
+        const s32 lim = g_p3dsRanksMax >= 0 ? g_p3dsRanksMax : (g_p3dsIsNew3DS ? 0 : 4);
+        if (lim > 0 && rows > lim) rows = lim;
+    }
+    hud3ds_bottom_screen(HUD3DS_SECTION_RANKS);
+    pe = &gCurrentHud->entry[HUD_CHALLENGE_PORTRAIT];
+    saved = *pe;
+    set_text_font(ASSET_FONTS_FUNFONT);
+    set_text_background_colour(0, 0, 0, 0);
+    for (row = 0; row < rows; row++) {
+        Object_Racer *r;
+        s32 pos = row + 1;
+        if (rows < n && row == rows - 1 && myPos > rows) pos = myPos;   /* última fila: uno mismo */
+        r = byPos[pos - 1];
+        if (r == NULL) continue;
+        sNum[row][0] = (char) ('0' + (pos % 10));
+        sNum[row][1] = '\0';
+        /* 20/12: con sombra también en la Old (sin sombra no se ganó nada:
+         * 20,8 -> 20,0 fps, dentro de la variación entre carreras). */
+        set_text_colour(0, 0, 0, 255, 200);
+        draw_text(&gHudDL, 11, 31 + row * 30, sNum[row], ALIGN_MIDDLE_CENTER);
+        if (r == me) set_text_colour(255, 224, 96, 0, 255);
+        else set_text_colour(255, 255, 255, 0, 255);
+        draw_text(&gHudDL, 10, 30 + row * 30, sNum[row], ALIGN_MIDDLE_CENTER);
+        if (r->characterId >= 0 && r->characterId < NUMBER_OF_CHARACTERS) {
+            *pe = saved;
+            pe->pos.x = 20.0f;
+            pe->pos.y = (f32) (18 + row * 30);
+            pe->scale = 0.75f;
+            pe->spriteID = r->characterId + HUD_SPRITE_PORTRAIT;
+            hud_element_render(&gHudDL, &gHudMtx, &gHudVtx, pe);
+        }
+    }
+    *pe = saved;
+    hud3ds_bottom_screen(HUD3DS_SECTION_END);
+}
 #endif
 
 void hud_main_hub(Object *obj, s32 updateRate) {
@@ -4130,26 +4246,38 @@ void hud_finish_position(Object_Racer *racer) {
         get_racer_objects(&racerCount);
         if (gNumActivePlayers >= 2 &&
             (is_in_two_player_adventure() == FALSE || is_postrace_viewport_active() == FALSE)) {
+            s32 p3dsDy = 0;
+#if defined(__3DS__) && defined(NATIVE_PORT)
+            /* 15/12: en red la carrera es "de 2 jugadores" pero cada consola
+             * dibuja UNA sola vista. El puesto (sprite) se recoloca para la
+             * vista completa y queda en el centro, pero el texto RACE/LAP se
+             * dibuja en la posición de pantalla partida y lo tapaba (foto del
+             * usuario). Se baja el texto por debajo del puesto. */
+            if (hud_presentation_viewport_layout() == VIEWPORT_LAYOUT_1_PLAYER &&
+                gHUDNumPlayers > VIEWPORT_LAYOUT_1_PLAYER) {
+                p3dsDy = 80;
+            }
+#endif
             set_text_font(FONT_COLOURFUL);
             if (racerCount != racer->finishPosition) {
                 set_text_colour(255, 255, 255, 0, 255);
                 draw_text(&gHudDL, gCurrentHud->entry[HUD_RACE_TIME_NUMBER].pos.x - FINISH_TEXT_OFFSET,
-                          gCurrentHud->entry[HUD_RACE_TIME_NUMBER].pos.y, "RACE", ALIGN_TOP_LEFT);
+                          gCurrentHud->entry[HUD_RACE_TIME_NUMBER].pos.y + p3dsDy, "RACE", ALIGN_TOP_LEFT);
                 hud_timer_render(gCurrentHud->entry[HUD_RACE_TIME_NUMBER].pos.x + FINISH_TIME_OFFSET,
-                                 gCurrentHud->entry[HUD_RACE_TIME_NUMBER].pos.y,
+                                 gCurrentHud->entry[HUD_RACE_TIME_NUMBER].pos.y + p3dsDy,
                                  gCurrentHud->entry[HUD_RACE_TIME_NUMBER].timer.minutes,
                                  gCurrentHud->entry[HUD_RACE_TIME_NUMBER].timer.seconds,
                                  gCurrentHud->entry[HUD_RACE_TIME_NUMBER].timer.hundredths, 1);
                 draw_text(&gHudDL, gCurrentHud->entry[HUD_LAP_TIME_TEXT].pos.x - FINISH_TEXT_OFFSET,
-                          gCurrentHud->entry[HUD_LAP_TIME_TEXT].pos.y, "LAP", ALIGN_TOP_LEFT);
+                          gCurrentHud->entry[HUD_LAP_TIME_TEXT].pos.y + p3dsDy, "LAP", ALIGN_TOP_LEFT);
                 hud_timer_render(gCurrentHud->entry[HUD_LAP_TIME_TEXT].pos.x + FINISH_TIME_OFFSET,
-                                 gCurrentHud->entry[HUD_LAP_TIME_TEXT].pos.y,
+                                 gCurrentHud->entry[HUD_LAP_TIME_TEXT].pos.y + p3dsDy,
                                  gCurrentHud->entry[HUD_LAP_TIME_TEXT].timer.minutes,
                                  gCurrentHud->entry[HUD_LAP_TIME_TEXT].timer.seconds,
                                  gCurrentHud->entry[HUD_LAP_TIME_TEXT].timer.hundredths, 1);
             } else {
                 draw_text(&gHudDL, gCurrentHud->entry[HUD_RACE_TIME_NUMBER].pos.x - 35,
-                          gCurrentHud->entry[HUD_RACE_TIME_NUMBER].pos.y, DID_NOT_FINISH, ALIGN_TOP_LEFT);
+                          gCurrentHud->entry[HUD_RACE_TIME_NUMBER].pos.y + p3dsDy, DID_NOT_FINISH, ALIGN_TOP_LEFT);
             }
         }
     }
@@ -4514,6 +4642,9 @@ void hud_time_trial_finish(Object_Racer *racer, s32 updateRate) {
         default:
             break;
     }
+#ifdef __3DS__
+    hud_render_rival_result();   /* 20/12 RIVALS */
+#endif
 }
 
 /**
@@ -4613,8 +4744,16 @@ void hud_sound_stop(u16 soundID, s32 playerIndex) {
  * activado (no en modo técnico).
  */
 extern int g_p3dsBottomHud;
+extern int g_p3dsNetMatch;
 static s32 hud3ds_bottom_active(void) {
-    return g_p3dsBottomHud && gHUDNumPlayers == ONE_PLAYER;
+    if (!g_p3dsBottomHud) return 0;
+    if (gHUDNumPlayers == ONE_PLAYER) return 1;
+    /* 20/12 (Vanar): carrera en red. El juego calcula una partida de varios
+     * jugadores (gHUDNumPlayers > 1) pero esta consola muestra UNA sola vista
+     * (la suya): el minimapa y el objeto también van a la pantalla de abajo
+     * (ya se dibujaba ahí el fondo celeste). Solo cambia dónde se dibujan;
+     * la carrera no cambia. */
+    return g_p3dsNetMatch && cam_get_output_viewport_layout() == VIEWPORT_LAYOUT_1_PLAYER;
 }
 static void hud3ds_bottom_screen(u32 section) {
     if (!hud3ds_bottom_active()) {

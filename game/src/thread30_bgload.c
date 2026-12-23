@@ -63,7 +63,7 @@ void bgload_tick(void) {
              * is exactly the body of thread30_bgload's loop. Without it,
              * bgload_active() stays TRUE forever and the tracks menu freezes its
              * gMenuDelay (never zooms into a world / starts a race). */
-#ifdef __3DS__
+#if defined(__3DS__) && P3DS_LOGS
             {
                 /* Medidor del port de 3DS: cuánto tarda esta carga "de fondo"
                  * (aquí bloquea el juego entero). */

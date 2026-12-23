@@ -38,6 +38,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* 20/12 limpieza: marca de dónde va el bucle para el vigía (platform_3ds.c).
+ * Solo en builds de prueba (LOGS=1); en la versión normal no hace nada. */
+#if defined(__3DS__) && P3DS_LOGS
+#define P3DS_WHERE(n) do { extern volatile int g_p3dsWhere; g_p3dsWhere = (n); } while (0)
+#else
+#define P3DS_WHERE(n) do { } while (0)
+#endif
 #endif
 
 /************ .data ************/
@@ -564,7 +572,7 @@ s32 level_is_race(void) {
  * Sets weather, fog and active cutscenes where applicable.
  * Official Name: levelInit
  */
-#ifdef __3DS__
+#if defined(__3DS__) && P3DS_LOGS
 extern unsigned long long svcGetSystemTick(void);
 extern void p3ds_tirones_log(const char *fmt, ...);
 static unsigned long long s_llT0; /* 08/12: medidor de carga (Old) */
@@ -572,8 +580,9 @@ static unsigned long long s_llT0; /* 08/12: medidor de carga (Old) */
 void level_load(s32 levelId, s32 numberOfPlayers, s32 entranceId, Vehicle vehicleId, s32 cutsceneId) {
     s8 *someAsset;
     s32 i;
-#ifdef __3DS__
+#if defined(__3DS__) && P3DS_LOGS
     s_llT0 = svcGetSystemTick();
+    P3DS_WHERE(60);   /* 19/12 vigía */
 #endif
 #ifdef NATIVE_PORT
     /*
@@ -997,13 +1006,15 @@ void level_load(s32 levelId, s32 numberOfPlayers, s32 entranceId, Vehicle vehicl
         cutsceneId = CUTSCENE_ID_UNK_64;
     }
     cutscene_id_set(cutsceneId);
-#ifdef __3DS__
+#if defined(__3DS__) && P3DS_LOGS
     {
         unsigned long long t1 = svcGetSystemTick();
+        P3DS_WHERE(61);
 #endif
     init_track(gCurrentLevelHeader->geometry, gCurrentLevelHeader->skybox, numberOfPlayers, vehicleId, entranceId,
                gCurrentLevelHeader->collectables, gCurrentLevelHeader->unkBA);
-#ifdef __3DS__
+#if defined(__3DS__) && P3DS_LOGS
+        P3DS_WHERE(62);
         p3ds_tirones_log("    nivel %d: antes de la pista=%.0f pista=%.0f ms", (int)levelId,
                          (double)(t1 - s_llT0) / 268111.856,
                          (double)(svcGetSystemTick() - t1) / 268111.856);
@@ -1259,6 +1270,9 @@ void level_free(void) {
             skyTexture = DKR_PTR(TextureHeader, levelHeader->unkA4);
         }
     }
+#if defined(__3DS__) && P3DS_LOGS
+    unsigned long long lfA = svcGetSystemTick(), lfB, lfC, lfD, lfE;   /* 19/12 */
+#endif
     aitable_free();
     bgdraw_primcolour(0, 0, 0);
     sndp_stop_all_looped();
@@ -1266,7 +1280,13 @@ void level_free(void) {
     music_jingle_stop();
     music_channel_reset_all();
     lights_free();
+#if defined(__3DS__) && P3DS_LOGS
+    lfB = svcGetSystemTick();
+#endif
     free_track();
+#if defined(__3DS__) && P3DS_LOGS
+    lfC = svcGetSystemTick();
+#endif
     audspat_reset();
     sound_volume_change(VOLUME_NORMAL);
     if (weatherEnabled) {
@@ -1279,6 +1299,9 @@ void level_free(void) {
         mempool_free(levelHeader);
         gCurrentLevelHeader = NULL;
     }
+#if defined(__3DS__) && P3DS_LOGS
+    lfD = svcGetSystemTick();
+#endif
 #ifdef NATIVE_PORT
     /*
      * unload_level_game() drains the old graphics task before reaching here.
@@ -1287,6 +1310,12 @@ void level_free(void) {
      * addresses and tombstones.
      */
     gfx_dkr_stage_resources_released();
+#endif
+#if defined(__3DS__) && P3DS_LOGS
+    lfE = svcGetSystemTick();
+    p3ds_tirones_log("    descarga nivel: sonido/luces=%.0f pista=%.0f clima/cielo=%.0f graficos=%.0f ms",
+                     (double)(lfB - lfA) / 268111.856, (double)(lfC - lfB) / 268111.856,
+                     (double)(lfD - lfC) / 268111.856, (double)(lfE - lfD) / 268111.856);
 #endif
 }
 

@@ -300,6 +300,18 @@ s32 presentation_rand_range(s32 min, s32 max) {
  * compatibility targets: byte-exact ROM ordering at the shipping original
  * cadence, and the pre-FPS native gameplay stream at opt-in enhanced cadence. */
 s32 cadence_compat_rand_range(s32 min, s32 max) {
+#ifdef __3DS__
+    /* 15/12: en partida en red, estos sorteos (HUD, ruido del motor, voces,
+     * destellos de sprites) dependen de lo que DIBUJA o SUENA en cada consola:
+     * cámara propia, y la 2DS se salta dibujos para ponerse al día. Si salen
+     * del azar del juego, cada consola sortea un número distinto de veces y la
+     * carrera se separa (MEDIDO: "sorteos" distintos desde img 60-90, a veces
+     * en la 1.a sala). En red van siempre al azar de presentación. */
+    {
+        extern int g_p3dsNetMatch;
+        if (g_p3dsNetMatch) return presentation_rand_range(min, max);
+    }
+#endif
     if (platform_sim_tick_fields() == 2) {
         return rand_range(min, max);
     }

@@ -3,6 +3,29 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__3DS__)
+#include <stdio.h>
+static uint8_t *sRingCache;
+static size_t sRingCacheBytes;
+/* 19/12: el anillo (~3 MB) se pide a la memoria "linear" (MEDIDO en la 2DS:
+ * ~6,3 MB libres y casi sin usar por el juego), no al heap normal, que en la
+ * 2.a sala sin reiniciar está troceado (MEDIDO: 3,8 MB libres dentro pero el
+ * bloque mayor solo ~1 MB -> "lab startup rejected at stage=snapshot-ring").
+ * Si la linear no alcanza, se intenta con malloc como antes. */
+static int sRingCacheLinear;
+extern void *linearAlloc(size_t size);
+extern void linearFree(void *mem);
+static void ring_cache_free(void) {
+    if (sRingCache != NULL) {
+        if (sRingCacheLinear) linearFree(sRingCache);
+        else free(sRingCache);
+    }
+    sRingCache = NULL;
+    sRingCacheBytes = 0u;
+    sRingCacheLinear = 0;
+}
+#endif
+
 bool mdkr_rollback_ring_init(
     MdkrRollbackRing *ring, const MdkrRollbackSnapshotRegistry *registry,
     unsigned slots) {
@@ -13,8 +36,34 @@ bool mdkr_rollback_ring_init(
     if (snapshot_bytes == 0u || snapshot_bytes > SIZE_MAX / slots ||
         snapshot_bytes > MDKR_ROLLBACK_MAX_RING_BYTES / slots) return false;
     memset(ring, 0, sizeof(*ring));
+#if defined(__3DS__)
+    /* 15/12: en 3DS el bloque del anillo (~3 MB) se guarda entre carreras y
+     * entre partidas en red: en la 2DS, la 2.a partida sin reiniciar ya no
+     * encontraba 3 MB seguidos ("lab startup rejected at stage=snapshot-ring"). */
+    {
+        const size_t need = (size_t)slots * snapshot_bytes;
+        if (sRingCache == NULL || sRingCacheBytes < need) {
+            ring_cache_free();
+            sRingCache = (uint8_t *)linearAlloc(need);
+            if (sRingCache != NULL) {
+                sRingCacheLinear = 1;
+            } else {
+                sRingCache = (uint8_t *)malloc(need);
+            }
+            fprintf(stderr, "[ROLLBACK] 3DS: anillo de %u KB en %s\n",
+                    (unsigned)(need / 1024u),
+                    sRingCache == NULL ? "NINGUNA (sin memoria)"
+                                       : (sRingCacheLinear ? "memoria linear" : "heap normal"));
+            if (sRingCache == NULL) return false;
+            sRingCacheBytes = need;
+        }
+        memset(sRingCache, 0, need);
+        ring->storage = sRingCache;
+    }
+#else
     ring->storage = (uint8_t *)calloc(slots, snapshot_bytes);
     if (ring->storage == NULL) return false;
+#endif
     ring->registry = registry;
     ring->snapshot_bytes = snapshot_bytes;
     ring->slot_count = slots;
@@ -25,9 +74,23 @@ bool mdkr_rollback_ring_init(
 
 void mdkr_rollback_ring_destroy(MdkrRollbackRing *ring) {
     if (ring == NULL) return;
+#if defined(__3DS__)
+    if (ring->storage != sRingCache) free(ring->storage); /* el guardado no se libera */
+#else
     free(ring->storage);
+#endif
     memset(ring, 0, sizeof(*ring));
 }
+
+#if defined(__3DS__)
+/* 19/12: soltar el bloque guardado (~3 MB) al salir del online. Si seguía
+ * reservado, una carrera SIN red después (Walrus Cove, más corredores) se
+ * quedaba sin memoria en la 2DS: pantalla casi negra y 5 fps (MEDIDO).
+ * Solo llamar con el anillo sin uso (después de level_end). */
+void mdkr_rollback_ring_release_cache_3ds(void) {
+    ring_cache_free();
+}
+#endif
 
 void mdkr_rollback_ring_set_clock(
     MdkrRollbackRing *ring, MdkrRollbackClockFn clock, void *context) {

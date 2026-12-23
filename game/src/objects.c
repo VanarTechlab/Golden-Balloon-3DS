@@ -4105,6 +4105,10 @@ void adventure_party_trophy_award_note(Settings *settings) {
 #ifdef __3DS__
 /* 08/12: adornos que la 3DS vieja quita en 1 jugador (ver track_setup_racers). */
 int g_p3dsOldDecor = 1;
+/* 15/12: modo ligero en red para la Old (2DS): recorte por la vista, distancia
+ * reducida de objetos (40 %) y karts de la IA con menos detalle antes. Todo es
+ * solo dibujo. 0 = como antes (en red nada de eso). */
+int g_p3dsNetLight = 1;
 static s32 p3ds_old_drop_decor(Object *obj, s32 raceType) {
     extern int g_p3dsIsNew3DS, g_p3dsNetMatch;
     if (g_p3dsIsNew3DS || g_p3dsNetMatch || !g_p3dsOldDecor || obj == NULL ||
@@ -4316,6 +4320,19 @@ void track_setup_racers(Vehicle vehicle, u32 entranceID, s32 playerCount) {
     }
     if (raceType == RACETYPE_HUBWORLD || numPlayers >= 3) {
         gNumRacers = numPlayers;
+#if defined(__3DS__) && MDKR_ENABLE_ONLINE_BETA
+        {   /* 16/12: en la N64, con 3-4 jugadores no hay IA. En la carrera en
+             * red sí, como con 2: se completa hasta 4 corredores (con una 3DS
+             * vieja) o 6. Lo mismo en todas las consolas (sale de la ficha). */
+            extern int g_p3dsNetMatch;
+            if (g_p3dsNetMatch && raceType == RACETYPE_DEFAULT) {
+                const s32 netRacers = get_multiplayer_racer_count();
+                if (netRacers > gNumRacers && netRacers <= 8) {
+                    gNumRacers = netRacers;
+                }
+            }
+        }
+#endif
         if (level_properties_get() == 0 && D_800DC708 != 0) {
             spawnAngle[0] += D_800DC708;
             D_800DC708 = 0;
@@ -6988,6 +7005,13 @@ void obj_destroy(Object *obj, s32 arg1) {
 /**
  * Updates all objects in the game.
  */
+#ifdef __3DS__
+/* 14/12 medidor "logica": reparto de obj_update por imagen. 0 inicio (anims,
+ * interacciones, objetos con colisión), 1 objetos sueltos, 2 corredores
+ * (update_player_racer: física + IA), 3 resto (racerfx, armas, partículas...). */
+unsigned long long g_p3dsObjPh[4];
+unsigned g_p3dsObjPhN[2];   /* 0 objetos sueltos actualizados, 1 corredores */
+#endif
 void obj_update(s32 updateRate) {
     s32 i;
     s32 j;
@@ -6995,6 +7019,10 @@ void obj_update(s32 updateRate) {
     ModelInstance *modInst;
     s32 sp54;
     Object *obj;
+#if defined(__3DS__) && (P3DS_LOGS || P3DS_FPS)
+    extern unsigned long long svcGetSystemTick(void);
+    unsigned long long p3dsT0 = svcGetSystemTick(), p3dsT1;
+#endif
 
     func_800245B4(-1);
     gEventStartTimer = gEventCountdown;
@@ -7027,6 +7055,9 @@ void obj_update(s32 updateRate) {
     for (i = 0; i < gCollisionObjectCount; i++) {
         obj_collision_transform(gCollisionObjects[i]);
     }
+#if defined(__3DS__) && (P3DS_LOGS || P3DS_FPS)
+    p3dsT1 = svcGetSystemTick(); g_p3dsObjPh[0] += p3dsT1 - p3dsT0; p3dsT0 = p3dsT1;
+#endif
     // Update nonspecific objects
     j = gObjectCount;
     for (i = gObjectListStart; i < j; i++) {
@@ -7055,10 +7086,18 @@ void obj_update(s32 updateRate) {
             }
         }
     }
+#if defined(__3DS__) && (P3DS_LOGS || P3DS_FPS)
+    p3dsT1 = svcGetSystemTick(); g_p3dsObjPh[1] += p3dsT1 - p3dsT0; p3dsT0 = p3dsT1;
+    g_p3dsObjPhN[0] += (unsigned)(j - gObjectListStart);
+    g_p3dsObjPhN[1] += (unsigned)gNumRacers;
+#endif
     // Update racers
     for (i = 0; i < gNumRacers; i++) {
         update_player_racer((*gRacers)[i], updateRate);
     }
+#if defined(__3DS__) && (P3DS_LOGS || P3DS_FPS)
+    p3dsT1 = svcGetSystemTick(); g_p3dsObjPh[2] += p3dsT1 - p3dsT0; p3dsT0 = p3dsT1;
+#endif
 #ifdef NATIVE_PORT
     /* Physics has completed; companions now inherit the authoritative pose. */
     taj_visual_tick(updateRate);
@@ -8699,6 +8738,62 @@ s32 mdkr_scene_render_partition_excluded(const Object *obj) {
  * Update the object stack trace, set the draw pointers, then begin rendering the object.
  * Official Name: objPrintObject
  */
+#ifdef __3DS__
+/* 15/12: objetos fuera de la vista. El juego solo mira si el trozo de
+ * escenario es visible y la distancia, no si el objeto cae dentro de la
+ * cámara (MEDIDO 2DS mundo central: 7 ranas dibujadas sin verse, 5 ms).
+ * Solo decorado y objetos del mundo, solo en juego, con margen: esfera de
+ * radio 150 + 300 x escala y vista un 30 % más ancha/alta. Los karts nunca.
+ * g_p3dsObjCull: Old = 1 (main_3ds.c), R + Derecha + tocar. */
+int g_p3dsObjCull = 0;
+unsigned g_p3dsObjCulled;
+extern MtxF gViewProjMatrixF;
+extern MtxF gPerspectiveMatrixF;
+static int p3ds_cull_bhv(int b) {
+    switch (b) {
+        case BHV_SCENERY: case BHV_FROG: case BHV_DOOR: case BHV_TT_DOOR:
+        case BHV_PARK_WARDEN: case BHV_ANIMATED_OBJECT: case BHV_ANIMATED_OBJECT_2:
+        case BHV_ANIMATED_OBJECT_3: case BHV_ANIMATED_OBJECT_4: case BHV_BUTTERFLY:
+        case BHV_FISH: case BHV_WORLD_KEY: case BHV_GOLDEN_BALLOON: case BHV_TROPHY_CABINET:
+        case BHV_BONUS: case BHV_SILVER_COIN: case BHV_SILVER_COIN_2: case BHV_WEAPON_BALLOON:
+        case BHV_BANANA: case BHV_CHARACTER_FLAG: case BHV_EXIT:
+            return 1;
+        default:
+            return 0;
+    }
+}
+int p3ds_obj_offscreen(Object *obj) {
+    /* 15/12: nunca en red (MEDIDO: New <-> 2DS desincronizadas desde la
+     * imagen 60-90; las dos consolas deben dibujar/ejecutar lo mismo). */
+    extern int g_p3dsNetMatch;
+    /* 15/12: en red también si g_p3dsNetLight (la causa de la desincronización
+     * era el azar del dibujo, ya separado en red). Solo dibujo. */
+    if (g_p3dsNetMatch && !g_p3dsNetLight) return 0;
+    if (!g_p3dsObjCull || obj == NULL || get_game_mode() != GAMEMODE_INGAME ||
+        !p3ds_cull_bhv(obj->behaviorId))
+        return 0;
+    const float s = fabsf(gPerspectiveMatrixF[2][3]);
+    if (!(s > 1.0e-6f)) return 0;   /* no es una perspectiva (orto): no se toca */
+    const float x = obj->trans.x_position, y = obj->trans.y_position, z = obj->trans.z_position;
+    const float cx = (x * gViewProjMatrixF[0][0] + y * gViewProjMatrixF[1][0] +
+                      z * gViewProjMatrixF[2][0] + gViewProjMatrixF[3][0]) / s;
+    const float cy = (x * gViewProjMatrixF[0][1] + y * gViewProjMatrixF[1][1] +
+                      z * gViewProjMatrixF[2][1] + gViewProjMatrixF[3][1]) / s;
+    const float cw = (x * gViewProjMatrixF[0][3] + y * gViewProjMatrixF[1][3] +
+                      z * gViewProjMatrixF[2][3] + gViewProjMatrixF[3][3]) / s;
+    if (!isfinite(cx) || !isfinite(cy) || !isfinite(cw)) return 0;
+    float sc = fabsf(obj->trans.scale);
+    if (!(sc > 0.0f)) sc = 1.0f;
+    if (sc > 8.0f) sc = 8.0f;
+    const float r = 150.0f + 300.0f * sc;
+    if (cw < -r) return 1;   /* detrás de la cámara */
+    const float px = fabsf(gPerspectiveMatrixF[0][0]) / s;
+    const float py = fabsf(gPerspectiveMatrixF[1][1]) / s;
+    if (fabsf(cx) - 1.3f * cw > r * sqrtf(px * px + 1.0f)) return 1;   /* a un lado */
+    if (fabsf(cy) - 1.3f * cw > r * sqrtf(py * py + 1.0f)) return 1;   /* arriba/abajo */
+    return 0;
+}
+#endif
 void render_object(Gfx **dList, Mtx **mtx, Vertex **verts, Object *obj) {
     f32 scale;
 #if MDKR_ENABLE_ONLINE_BETA
@@ -8737,12 +8832,67 @@ void render_object(Gfx **dList, Mtx **mtx, Vertex **verts, Object *obj) {
     if (obj->trans.flags & (OBJ_FLAGS_INVISIBLE | OBJ_FLAGS_SHADOW_ONLY)) {
         return;
     }
+#ifdef __3DS__
+    if (p3ds_obj_offscreen(obj)) {   /* 15/12: fuera de la vista */
+        g_p3dsObjCulled++;
+        return;
+    }
+#endif
     update_object_stack_trace(OBJECT_DRAW, obj->objectID);
     gObjectCurrDisplayList = *dList;
     gObjectCurrMatrix = *mtx;
     gObjectCurrVertexList = *verts;
     scale = obj->trans.scale;
+#ifdef __3DS__
+    /* Medidor "objs" (14/12, A2): marca cada objeto de primer nivel en la
+     * lista (0x3D62 kart / 0x3D60 otro | id ... 0x3D61 fin). gfx_pc_dkr.c. */
+    static int s_d3ObjDepth;
+    extern int g_d3ObjMark, g_d3ObjCompile;
+    extern void rendermode_force_next_3ds(void);
+    /* 14/12: solo en carrera. En la vista previa del menú Tracks los objetos
+     * compilados salían "volando" (2DS). */
+    /* 15/12: también en la selección de personaje si g_d3ObjMenu (Old por
+     * defecto; R + Izquierda + tocar). Las vistas enmarcadas las sigue
+     * descartando gfx_pc_dkr.c (viewport < 90 %). */
+    extern int g_d3ObjMenu;
+    extern s32 gCurrentMenuId;
+    const int d3ObjMark = (g_d3ObjMark || g_d3ObjCompile) && s_d3ObjDepth == 0 &&
+                          (get_game_mode() == GAMEMODE_INGAME ||
+                           (g_d3ObjMenu && get_game_mode() == GAMEMODE_MENU &&
+                            gCurrentMenuId == MENU_CHARACTER_SELECT));
+    if (d3ObjMark && g_d3ObjCompile) {
+        /* Karts compilados: el objeto empieza poniendo su material entero
+         * (no depende del anterior) y se puede saltar sin afectar al siguiente. */
+        rendermode_force_next_3ds();
+    }
+    if (d3ObjMark) {
+        gDPNoOpTag(gObjectCurrDisplayList++,
+                   (obj->behaviorId == BHV_RACER ? 0x3D620000u : 0x3D600000u) |
+                       (((u32)(uintptr_t)obj >> 3) & 0xFFFFu));  /* identidad del objeto */
+        /* 15/12 medidor ">> otop": tipo de objeto (behaviorId) en w0. */
+        (gObjectCurrDisplayList - 1)->words.w0 |= ((u32)obj->behaviorId & 0xFFFFu);
+    }
+    s_d3ObjDepth++;
+    /* 14/12 medidor ">> esc": coste del juego armando cada objeto (CPU, antes
+     * de dibujar). 0 karts, 1 otros; solo objetos de primer nivel. */
+    extern unsigned long long svcGetSystemTick(void);
+    extern unsigned long long g_p3dsRObjTk[2];
+    extern unsigned g_p3dsRObjN[2];
+    const unsigned long long p3dsR0 = svcGetSystemTick();
+#endif
     render_object_parts(obj);
+#ifdef __3DS__
+    if (s_d3ObjDepth == 1) {
+        const int k = obj->behaviorId == BHV_RACER ? 0 : 1;
+        g_p3dsRObjTk[k] += svcGetSystemTick() - p3dsR0;
+        g_p3dsRObjN[k]++;
+    }
+    s_d3ObjDepth--;
+    if (d3ObjMark) {
+        gDPNoOpTag(gObjectCurrDisplayList++, 0x3D610000u);
+        if (g_d3ObjCompile) rendermode_force_next_3ds();
+    }
+#endif
     obj->trans.scale = scale;
     *dList = gObjectCurrDisplayList;
     *mtx = gObjectCurrMatrix;
@@ -8903,6 +9053,71 @@ static s32 racer_model_never_posed(const Object *obj, s32 modelIndex) {
  * hashed by the [SIMHASH] v3 stream. obj_lod_tick() passes FALSE and gets the
  * authored ladder; only set_temp_model_transforms(), whose result never leaves
  * the display list, passes TRUE. */
+#ifdef __3DS__
+/* 19/12 (opciones 1 y 2 de Vanar, SOLO 1 jugador, SOLO Old 3DS). MEDIDO en
+ * la 2DS (Walrus Cove): en la salida, con los karts juntos, el dibujo sube de
+ * ~34 a 55-70 ms por imagen (11-14 fps). Opción 1: solo los 3 karts de la IA
+ * más cercanos al jugador van con su modelo normal; los demás, un nivel menos
+ * de detalle. Opción 2: en la salida (cuenta atrás + ~5 s) solo los 2 más
+ * cercanos; del 3.o al 5.o un nivel menos y del 6.o en adelante dos niveles.
+ * Se aplica igual a la elección de la simulación y a la del dibujo (el dibujo
+ * no puede usar un modelo que no se anima). Nunca en red. */
+unsigned g_p3dsKartBumped;      /* karts dibujados con menos detalle (fps.txt) */
+static s32 p3ds_sp_kart_lod_bump(Object *obj, Object_Racer *racer, s32 forDraw) {
+    extern int g_p3dsIsNew3DS, g_p3dsNetMatch, g_frameCounter;
+    static int sGoFrame = -1;
+    s32 nr = 0, r, humans = 0, rank = 0, bump = 0, start;
+    Object **rs;
+    Object *human = NULL;
+    f32 my, dx, dy, dz;
+    if (g_p3dsIsNew3DS || g_p3dsNetMatch || racer->playerIndex != PLAYER_COMPUTER) {
+        return 0;
+    }
+    rs = get_racer_objects(&nr);
+    for (r = 0; rs != NULL && r < nr; r++) {
+        if (rs[r] != NULL && rs[r]->racer != NULL && rs[r]->racer->playerIndex != PLAYER_COMPUTER) {
+            humans++;
+            human = rs[r];
+        }
+    }
+    if (humans != 1 || human == NULL) {
+        return 0;
+    }
+    /* ventana de la salida: cuenta atrás, y ~5 s (150 imágenes) desde el GO */
+    if (get_race_countdown() > 0) {
+        sGoFrame = -1;
+        start = TRUE;
+    } else {
+        if (sGoFrame < 0) sGoFrame = g_frameCounter;
+        start = (g_frameCounter - sGoFrame) < 150;
+    }
+    dx = obj->trans.x_position - human->trans.x_position;
+    dy = obj->trans.y_position - human->trans.y_position;
+    dz = obj->trans.z_position - human->trans.z_position;
+    my = dx * dx + dy * dy + dz * dz;
+    for (r = 0; r < nr; r++) {
+        Object *o = rs[r];
+        f32 d;
+        if (o == NULL || o == obj || o->racer == NULL || o->racer->playerIndex != PLAYER_COMPUTER) {
+            continue;
+        }
+        dx = o->trans.x_position - human->trans.x_position;
+        dy = o->trans.y_position - human->trans.y_position;
+        dz = o->trans.z_position - human->trans.z_position;
+        d = dx * dx + dy * dy + dz * dz;
+        if (d < my) rank++;   /* rank = cuántos karts de la IA están más cerca */
+    }
+    /* 19/12: queda SOLO la salida (opción 2). MEDIDO en la 2DS: la opción 1
+     * (resto de la carrera) no cambiaba nada medible (Walrus 23,0 -> 23,1 fps);
+     * la salida sí: 14,7 -> 16,7 fps. */
+    if (start) {
+        if (rank >= 5) bump = 2;
+        else if (rank >= 2) bump = 1;
+    }
+    if (forDraw && bump) g_p3dsKartBumped++;
+    return bump;
+}
+#endif
 static s32 racer_model_index_for_view(Object *obj, Object_Racer *racer,
                                       f32 distance, f32 *scaleMultiplier,
                                       s32 allowLodBias) {
@@ -8926,7 +9141,16 @@ static s32 racer_model_index_for_view(Object *obj, Object_Racer *racer,
             assetIndex = 0;
         }
         thresholds = (u8 *)get_misc_asset(assetIndex + VEHICLE_BOSSES);
+#if defined(__3DS__) && MDKR_ENABLE_ONLINE_BETA
+        /* 16/12: en red con 3-4 jugadores la carrera "cree" que hay pantalla
+         * partida en 3-4 y elegía los modelos más simples, aunque cada consola
+         * dibuja UNA vista. Solo en el dibujo (allowLodBias): la elección que
+         * entra en la simulación no cambia, así que no desincroniza. */
+        thresholds += (allowLodBias ? cam_get_output_viewport_layout()
+                                    : cam_get_viewport_layout()) * 10;
+#else
         thresholds += cam_get_viewport_layout() * 10;
+#endif
         if (get_current_viewport() != racer->playerIndex) {
             thresholds += 5;
         }
@@ -8938,7 +9162,8 @@ static s32 racer_model_index_for_view(Object *obj, Object_Racer *racer,
              * red (las dos consolas deben elegir igual). */
             extern int g_p3dsIsNew3DS, g_p3dsNetMatch;
             extern float g_p3dsRacerLod;
-            if (!g_p3dsIsNew3DS && !g_p3dsNetMatch && racer->playerIndex == PLAYER_COMPUTER &&
+            if (!g_p3dsIsNew3DS && (!g_p3dsNetMatch || g_p3dsNetLight) &&
+                racer->playerIndex == PLAYER_COMPUTER &&
                 g_p3dsRacerLod > 1.0f) {
                 scaledDistance = (s32)((f32)scaledDistance * g_p3dsRacerLod);
             }
@@ -8954,6 +9179,65 @@ static s32 racer_model_index_for_view(Object *obj, Object_Racer *racer,
             ((f32 *)get_misc_asset(ASSET_MISC_4))[racer->characterId];
         modelIndex = racer_lod_index_for_scaled(scaledDistance, thresholds);
         fromDistanceLadder = TRUE;
+#ifdef __3DS__
+        modelIndex += p3ds_sp_kart_lod_bump(obj, racer, allowLodBias);
+#endif
+#if defined(__3DS__) && MDKR_ENABLE_ONLINE_BETA
+        {   /* 16/12: en red, el modelo que se anima (el de la simulación) se
+             * elegía con la cámara de OTRO jugador (la última vista) y la tabla
+             * de pantalla partida en 3-4: lejos de esa cámara quedaba el modelo
+             * simple, y el dibujo no puede usar uno que no se anima. En red se
+             * anima siempre el de más detalle: igual en todas las consolas (no
+             * desincroniza) y cada una lo dibuja bien de cerca y de lejos. */
+            extern int g_p3dsNetMatch, g_p3dsNetFew;
+            if (!allowLodBias && g_p3dsNetMatch) {
+                if (!g_p3dsNetFew) {
+                    modelIndex = 0;
+                } else {
+                    /* 16/12 (opción C, con 3DS vieja): el detalle según la
+                     * distancia al jugador HUMANO más cercano (posiciones de la
+                     * simulación: iguales en todas las consolas). Cerca de
+                     * alguien: el segundo modelo (como la opción B); lejos de
+                     * todos: los más simples, que cuestan mucho menos. */
+                    s32 nr = 0, r;
+                    Object **rs = get_racer_objects(&nr);
+                    f32 best = -1.0f;
+                    for (r = 0; rs != NULL && r < nr; r++) {
+                        Object *h = rs[r];
+                        f32 dx, dy, dz, d;
+                        if (h == NULL || h->racer == NULL ||
+                            h->racer->playerIndex == PLAYER_COMPUTER) {
+                            continue;
+                        }
+                        dx = h->trans.x_position - obj->trans.x_position;
+                        dy = h->trans.y_position - obj->trans.y_position;
+                        dz = h->trans.z_position - obj->trans.z_position;
+                        d = sqrtf(dx * dx + dy * dy + dz * dz);
+                        if (best < 0.0f || d < best) best = d;
+                    }
+                    if (best < 0.0f) {
+                        modelIndex = 1;
+                    } else {
+                        u8 *th = (u8 *)get_misc_asset(assetIndex + VEHICLE_BOSSES);
+                        s32 sd = (s32)best >> 3;
+                        if (racer->playerIndex == PLAYER_COMPUTER || best > 1.0f) {
+                            th += 5;   /* tabla de "los demás" (de 1 jugador) */
+                        }
+                        sd *= ((f32 *)get_misc_asset(ASSET_MISC_4))[racer->characterId];
+                        /* 19/12 (opción D, con 3DS vieja): los karts pasan a
+                         * sus modelos simples a 2/3 de la distancia normal
+                         * (x1,5). Valor FIJO, igual en todas las consolas (no
+                         * usar g_p3dsRacerLod: vale distinto en New y Old y
+                         * desincronizaría). El kart propio de cada humano no
+                         * cambia (distancia 0 -> modelo 1). */
+                        sd = (s32)((f32)sd * 1.5f);
+                        modelIndex = racer_lod_index_for_scaled(sd, th);
+                        if (modelIndex < 1) modelIndex = 1;
+                    }
+                }
+            }
+        }
+#endif
     }
 
     firstModel = 0;
@@ -9376,7 +9660,16 @@ void render_object_parts(Object *obj) {
                         PARTICLE_UNK_FLAG_8000);
     } else {
         if (obj->header->modelType == OBJECT_MODEL_TYPE_3D_MODEL) {
+#if defined(__3DS__) && (P3DS_LOGS || P3DS_FPS)
+            /* 14/12 medidor ">> esc": modelo 3D de los karts (render_3d_model) */
+            extern unsigned long long svcGetSystemTick(void);
+            extern unsigned long long g_p3dsR3dTk;
+            const unsigned long long p3t0 = svcGetSystemTick();
             render_3d_model(obj);
+            if (obj->behaviorId == BHV_RACER) g_p3dsR3dTk += svcGetSystemTick() - p3t0;
+#else
+            render_3d_model(obj);
+#endif
         } else if (obj->header->modelType == OBJECT_MODEL_TYPE_SPRITE_BILLBOARD) {
             render_3d_billboard(obj);
         } else if (obj->header->modelType == OBJECT_MODEL_TYPE_MISC) {
@@ -13479,6 +13772,16 @@ void race_finish_time_trial(void) {
             vehicleID = VEHICLE_CAR;
         }
         settings->display_times = TRUE;
+#ifdef __3DS__
+        {   /* 20/12 RIVALS: ¿le ganaste al fantasma del rival? (lo dibuja game_ui.c) */
+            extern s32 g_p3dsRivalActive, g_p3dsRivalTime, g_p3dsRivalResult, g_p3dsRivalDiff;
+            if (g_p3dsRivalActive && bestCourseTime < 36001) {
+                g_p3dsRivalResult = bestCourseTime < g_p3dsRivalTime ? 1 : 2;
+                g_p3dsRivalDiff = bestCourseTime < g_p3dsRivalTime ? g_p3dsRivalTime - bestCourseTime
+                                                                   : bestCourseTime - g_p3dsRivalTime;
+            }
+        }
+#endif
 #ifdef NATIVE_PORT
         if (!tajTimeTrial && settings->unk115[0] == 0) {
 #else
@@ -13528,7 +13831,14 @@ void race_finish_time_trial(void) {
                 gTimeTrialCharacter = settings->racers[0].character;
 #endif
                 timetrial_swap_player_ghost(level_id());
+#ifdef __3DS__
+                {   /* 20/12 RIVALS: contra un rival no se ofrece guardar (pisaría el propio) */
+                    extern s32 g_p3dsRivalActive;
+                    if (!g_p3dsRivalActive) gHasGhostToSave = TRUE;
+                }
+#else
                 gHasGhostToSave = TRUE;
+#endif
             }
             if (osTvType == OS_TV_TYPE_PAL) {
                 bestCourseTime = (bestCourseTime * 6) / 5;
@@ -13723,6 +14033,28 @@ s32 timetrial_init_player_ghost(s32 playerID) {
     s32 ghostMapID;
 
     ghostMapID = timetrial_map_id();
+#ifdef __3DS__
+    {   /* 20/12 RIVALS: el fantasma del rival elegido, si es de esta pista y
+         * vehículo; si no, olvidar el del rival y cargar el propio. */
+        extern s32 p3ds_tt_load_rival(s32 mapId, s16 vehicle, s16 *characterID, s16 *time);
+        extern s32 g_p3dsRivalActive;
+        extern s32 g_p3dsRivalResult;
+        s16 rivalChar, rivalTime;
+        g_p3dsRivalResult = 0;   /* aviso de la carrera anterior fuera */
+        if (p3ds_tt_load_rival(level_id(), gPrevTimeTrialVehicle, &rivalChar, &rivalTime)) {
+            gTimeTrialVehicle = gPrevTimeTrialVehicle;
+            gTimeTrialCharacter = rivalChar;
+            gTimeTrialTime = rivalTime;
+            g_p3dsRivalActive = 1;
+            return CONTROLLER_PAK_GOOD;
+        }
+        if (g_p3dsRivalActive) {
+            g_p3dsRivalActive = 0;
+            gGhostMapID = -1;
+            ghostMapID = -1;
+        }
+    }
+#endif
 #ifdef NATIVE_PORT
     /* Issue #46: give this (level, vehicle) pair a live slot in the six-slot
      * DKRACING-GHOSTS window before the authored load looks for it, swapping
@@ -15577,6 +15909,37 @@ static void dkr_misc_trace_tables(void) {
     fflush(stderr);
 }
 
+#ifdef __3DS__
+/*
+ * 20/12 Golden Balloon 3DS: balance de Krunch (decisión de Vanar). En la ROM es
+ * el peor a propósito: peso 1.2, manejo 0.65 (el peor), derrape 570 y la salida
+ * más lenta (empuje 0.10-0.20 hasta velocidad 8). Queda como Banjo (manejo 0.9, derrape 600 y empuje de Banjo en velocidades 0..10) pero conserva
+ * su empuje a tope (velocidades 11..14: 0.37, 0.39, 0.39, 0.39) y con peso 1.1
+ * (20/12 04:35, Vanar: para diferenciarlo de Banjo). La curva 37
+ * la usan su coche, aerodeslizador y avión (medido en la ROM). Se aplica
+ * después de pasar las tablas a este procesador, en cada carga de la sección.
+ * Afecta también a Krunch manejado por la IA. Las dos consolas de una partida
+ * en red deben llevar el mismo build (como siempre).
+ */
+static void p3ds_balance_krunch(void) {
+    static const f32 kBanjoLow[11] = { 0.10f, 0.12f, 0.13f, 0.15f, 0.17f, 0.19f,
+                                       0.21f, 0.23f, 0.29f, 0.30f, 0.32f };
+    s32 byteLen = 0;
+    f32 *t;
+    s32 i;
+    t = (f32 *) dkr_misc_subasset(ASSET_MISC_RACER_WEIGHT, &byteLen);
+    if (t != NULL && byteLen >= 40) t[CHARACTER_KRUNCH] = 1.1f;   /* 1.2 -> 1.1 (como Drumstick): más rápido en bajadas, peor en subidas, salta menos */
+    t = (f32 *) dkr_misc_subasset(ASSET_MISC_RACER_HANDLING, &byteLen);
+    if (t != NULL && byteLen >= 40) t[CHARACTER_KRUNCH] = t[CHARACTER_BANJO];          /* 0.65 -> 0.9 */
+    t = (f32 *) dkr_misc_subasset(ASSET_MISC_8, &byteLen);
+    if (t != NULL && byteLen >= 40) t[CHARACTER_KRUNCH] = t[CHARACTER_BANJO];          /* 570 -> 600 */
+    t = (f32 *) dkr_misc_subasset(ASSET_MISC_RACERACCELERATION_KRUNCH, &byteLen);
+    if (t != NULL && byteLen >= 64) {
+        for (i = 0; i < 11; i++) t[i] = kBanjoLow[i];                                 /* 11..15 sin tocar */
+    }
+}
+#endif
+
 void dkr_misc_normalize_tables(void) {
     static const s16 sWordArrayMiscIds[] = {
         ASSET_MISC_4,  /* f32[10] per-character model-scale multiplier (objects.c) */
@@ -15625,6 +15988,9 @@ void dkr_misc_normalize_tables(void) {
      * also needs an LP64 stride conversion, so it is converted out to a native
      * array by dkr_boost_table() instead of in place. */
     dkr_misc_swap_shield_records();
+#ifdef __3DS__
+    p3ds_balance_krunch();   /* 20/12 */
+#endif
 
     dkr_misc_verify_tables();
     dkr_misc_trace_tables();

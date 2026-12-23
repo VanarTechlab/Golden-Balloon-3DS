@@ -33,6 +33,7 @@
 
 #include <math.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -63,6 +64,7 @@
 static C3D_RenderTarget *s_target;
 static DVLB_s *s_dvlb;
 static shaderProgram_s s_program;
+static shaderProgram_s s_programGpu; /* DVLE[1]: vértices por GPU */
 static int s_uLocPost;
 static bool s_inFrame;
 static bool s_ready;
@@ -75,6 +77,7 @@ static bool s_ready;
 #define BOT_Y_SCALE 0.8f
 extern int g_p3dsBottomHud;       /* main_3ds.c: 1 = HUD en la pantalla inferior */
 extern void (*g_dkr3dsScreenHook)(int bottom);
+extern void (*g_dkr3dsZoomHook)(int cy, int z10);
 static C3D_RenderTarget *s_targetBot;
 static int s_screen;              /* 0 = superior, 1 = inferior */
 
@@ -87,7 +90,8 @@ static int s_screen;              /* 0 = superior, 1 = inferior */
  * reducción a la inferior.
  */
 enum { SEC_NONE = 0, SEC_MINIMAP = 1, SEC_WEAPON = 2, SEC_PANEL = 3,
-       SEC_BALLOON = 4, SEC_BALNUM = 5, SEC_STATUS = 6, SEC_COUNT = 7 };
+       SEC_BALLOON = 4, SEC_BALNUM = 5, SEC_STATUS = 6, SEC_RANKS = 7, SEC_COUNT = 8 };
+static int s_ranksTtl;            /* 20/12: >0 = se dibujan las posiciones (aparta el objeto) */
 typedef struct {
     float S, Tx, Ty;              /* transformación actual */
     float bx0, by0, bx1, by1;     /* recuadro medido en esta imagen */
@@ -98,6 +102,12 @@ static BottomSection s_sec[SEC_COUNT];
 static int s_curSec;
 static C3D_Tex s_bgTex;
 static bool s_bgReady;
+/* 19/12: el juego dibujó el menú multijugador en la pantalla de abajo
+ * (marca 0x21): sin aplastar en vertical y sin la ventana propia. */
+static bool s_botFull;
+static bool s_netuiGame;
+/* 19/12: zoom de un texto en la pantalla de abajo alrededor de la fila cy. */
+static float s_zoom = 1.0f, s_zoomCy = 120.0f, s_zoomCx = 160.0f;
 static int s_lastBlendMode = -1;  /* para restaurar tras dibujar el fondo */
 static bool s_haveDepth;
 static bool s_lastDepth[4];
@@ -108,6 +118,66 @@ static uint16_t s_lastZmode;
 #define VBO_MAX_VERTS (3 * 24000)
 static float *s_vbo;
 static int s_vboUsed; /* vértices usados este frame */
+
+/* ===== Vértices por GPU (14/12/2026) =====================================
+ * Búfer compacto: posición del juego sin transformar (x, y, z, 1 en int16),
+ * color (4 bytes) y u/v S10.5 (2 x int16) = 16 bytes por vértice. La GPU
+ * hace la transformación (shader dkr.v.pica, uniforms mvp/uvA/uvB/misc). */
+#define VBO2_MAX_VERTS (3 * 12000)
+static int16_t *s_vbo2;
+static int s_vbo2Used;
+/* 16/12: dibujos saltados porque el búfer de vértices de la imagen se llenó
+ * (medidor "vbo=" en modo técnico): [0] normal, [1] compacto (GPU). */
+uint32_t g_c3dVboFull[2];
+static uint32_t s_vboFullLog[2];   /* lo mismo, para el registro (sin modo técnico) */
+static int s_vboPeak[2];           /* máximo usado desde la última línea del registro */
+static C3D_AttrInfo s_attrCpu, s_attrGpu;
+static C3D_BufInfo s_bufCpu, s_bufGpu;
+static int s_uLocMvp = -1, s_uLocUvA = -1, s_uLocUvB = -1, s_uLocMisc = -1;
+static int s_vsMode = -1;      /* 0 = camino de la CPU, 1 = vértices por GPU, -1 = sin fijar */
+static float s_gpuMvp[8][4];   /* matriz A (filas 0-3) y B (4-7) */
+static float s_gpuUv[8];
+static float s_gpuFarK;
+static bool s_gpuMvpValid, s_gpuUvValid;
+static int s_gpuCull = -1;
+int g_c3dGpuVtxOk;             /* 1 = el shader tiene los uniforms nuevos */
+uint64_t g_c3dTkBuild, g_c3dTkApply, g_c3dTkC3d;   /* medidor "mio:" */
+uint32_t g_c3dNApply, g_c3dNCollide;
+/*
+ * ESTADO SIN REPETIR (14/12/2026). citro3d marca como "cambiado" todo lo que
+ * se le pasa (C3D_TexBind, C3D_GetTexEnv, C3D_AlphaTest...) y en el siguiente
+ * dibujo lo vuelve a escribir entero en la GPU, aunque sea igual. MEDIDO en
+ * la 2DS: ~30 µs por C3D_DrawArrays. Aquí se recuerda lo último enviado y
+ * solo se pasa a citro3d lo que de verdad cambia.
+ *   s_texShadow  textura enlazada en cada unidad (y su "param" de muestreo)
+ *   s_envShadow  las 6 etapas TEV;  s_bufShadow / s_atShadow  búfer y alfa
+ * Quien toque citro3d por su cuenta (fondo, fps, ventana de red, subidas)
+ * llama a c3d_shadow_reset().
+ */
+uint32_t g_c3dTexBinds, g_c3dTexBindSkip, g_c3dEnvWrites, g_c3dEnvSkip;
+static const C3D_Tex *s_texShadow[2];
+static u32 s_texParamShadow[2];
+static C3D_TexEnv s_envShadow[6];
+static bool s_envShadowOk;
+static int s_bufShadow = -1, s_atShadow = -1;
+static void c3d_shadow_reset(void) {
+    s_texShadow[0] = s_texShadow[1] = NULL;
+    s_envShadowOk = false;
+    s_bufShadow = -1;
+    s_atShadow = -1;
+}
+static void c3d_bind_tex(int unit, C3D_Tex *t) {
+    if (s_texShadow[unit] == t && s_texParamShadow[unit] == t->param) {
+        g_c3dTexBindSkip++;
+        return;
+    }
+    C3D_TexBind(unit, t);
+    s_texShadow[unit] = t;
+    s_texParamShadow[unit] = t->param;
+    g_c3dTexBinds++;
+}
+uint32_t g_c3dGpuDraws, g_c3dGpuVerts;
+static void vs_cpu_mode(void);
 
 /* ===== Shaders (combinaciones de la N64) ================================= */
 struct ShaderProgram {
@@ -129,6 +199,7 @@ typedef struct {
     C3D_Tex tex;
     bool alive;   /* id reservado */
     bool loaded;  /* tiene datos */
+    uint32_t gen; /* cambia en cada subida/borrado (escenario compilado) */
 } TexSlot;
 
 static TexSlot *s_tex;
@@ -782,6 +853,8 @@ static void c3d_delete_texture(uint32_t id) {
     if (s_tex[id].loaded) C3D_TexDelete(&s_tex[id].tex);
     s_tex[id].loaded = false;
     s_tex[id].alive = false;
+    s_tex[id].gen++;
+    c3d_shadow_reset();
 }
 
 static void c3d_select_texture(int tile, uint32_t id) {
@@ -789,7 +862,7 @@ static void c3d_select_texture(int tile, uint32_t id) {
     s_lastTile = tile;
     s_boundTex[tile] = id;
     if (id != 0 && id < s_texNext && s_tex[id].loaded) {
-        C3D_TexBind(tile, &s_tex[id].tex);
+        c3d_bind_tex(tile, &s_tex[id].tex);
     }
 }
 
@@ -842,9 +915,11 @@ static bool c3d_upload_texture_raw(const uint8_t *rgba32_buf, int width, int hei
         }
         slot->loaded = true;
     }
+    slot->gen++;
     dst = (u8 *)slot->tex.data;
     write_rgba_to_tex(dst, rgba32_buf, width, height, tw, th);
     GSPGPU_FlushDataCache(slot->tex.data, slot->tex.size);
+    c3d_shadow_reset();
     C3D_TexBind(s_lastTile, &slot->tex);
     return true;
 }
@@ -886,6 +961,7 @@ static void apply_filter_all(void) {
         C3D_TexBind(0, &s_tex[s_boundTex[0]].tex);
     if (s_boundTex[1] && s_boundTex[1] < s_texNext && s_tex[s_boundTex[1]].loaded)
         C3D_TexBind(1, &s_tex[s_boundTex[1]].tex);
+    c3d_shadow_reset();
 }
 
 static GPU_TEXTURE_WRAP_PARAM cm_to_wrap(uint32_t cm) {
@@ -903,7 +979,7 @@ static void c3d_set_sampler_parameters(int tile, bool linear, uint32_t cms, uint
     C3D_TexSetFilter(&s_tex[id].tex, linear ? GPU_LINEAR : GPU_NEAREST,
                      linear ? GPU_LINEAR : GPU_NEAREST);
     C3D_TexSetWrap(&s_tex[id].tex, cm_to_wrap(cms), cm_to_wrap(cmt));
-    C3D_TexBind(tile, &s_tex[id].tex);
+    c3d_bind_tex(tile, &s_tex[id].tex);   /* solo si cambió textura o muestreo */
 }
 
 /* ======================================================================== */
@@ -1064,7 +1140,7 @@ static InputInfo s_tevCacheInputs;
  * copiar. La clave es el shader + los valores de las entradas, así que el
  * resultado es idéntico al de compilar.
  */
-#define TEVC_SIZE 256u
+#define TEVC_SIZE 1024u   /* 14/12: 256 -> 1024 (medido: todos los nuevos chocaban) */
 typedef struct {
     bool used;
     const struct ShaderProgram *prg;
@@ -1072,24 +1148,44 @@ typedef struct {
     C3D_TexEnv env[6];
     int bufMask;
     bool alphaTest;
+    uint32_t ser;   /* 14/12: cambia cada vez que la entrada se reescribe */
 } TevCacheEntry;
 static TevCacheEntry *s_tevc; /* se reserva en c3d_init */
+static uint32_t s_tevcSer;
+static TevCacheEntry *s_tevLastE;   /* entrada del combinador puesto ahora (o NULL) */
 
 static uint32_t tevc_hash(const struct ShaderProgram *prg, const InputInfo *ii) {
-    const uint8_t *b = (const uint8_t *)ii;
+    /* 14/12: por palabras de 32 bits (antes byte a byte: 136 vueltas). */
+    const uint32_t *w = (const uint32_t *)ii;
     uint32_t h = 2166136261u ^ (uint32_t)(uintptr_t)prg;
     size_t i;
-    for (i = 0; i < sizeof(*ii); i++) h = (h ^ b[i]) * 16777619u;
+    for (i = 0; i < sizeof(*ii) / 4u; i++) h = (h ^ w[i]) * 16777619u;
+    h ^= h >> 16;
     h ^= h >> 13;
     return h & (TEVC_SIZE - 1u);
 }
 
 static void tevc_apply(const TevCacheEntry *e) {
     int i;
-    for (i = 0; i < 6; i++) *C3D_GetTexEnv(i) = e->env[i];
-    C3D_TexEnvBufUpdate(C3D_Both, e->bufMask);
-    if (e->alphaTest) C3D_AlphaTest(true, GPU_GREATER, 77);
-    else C3D_AlphaTest(false, GPU_ALWAYS, 0);
+    for (i = 0; i < 6; i++) {
+        if (s_envShadowOk && memcmp(&s_envShadow[i], &e->env[i], sizeof(C3D_TexEnv)) == 0) {
+            g_c3dEnvSkip++;
+            continue;
+        }
+        C3D_SetTexEnv(i, (C3D_TexEnv *)&e->env[i]);
+        s_envShadow[i] = e->env[i];
+        g_c3dEnvWrites++;
+    }
+    s_envShadowOk = true;
+    if (e->bufMask != s_bufShadow) {
+        C3D_TexEnvBufUpdate(C3D_Both, e->bufMask);
+        s_bufShadow = e->bufMask;
+    }
+    if ((int)e->alphaTest != s_atShadow) {
+        if (e->alphaTest) C3D_AlphaTest(true, GPU_GREATER, 77);
+        else C3D_AlphaTest(false, GPU_ALWAYS, 0);
+        s_atShadow = e->alphaTest ? 1 : 0;
+    }
 }
 
 /* ======================================================================== */
@@ -1126,7 +1222,9 @@ static float fog_level_k(int level) {
 }
 
 /* level: 0 = sin niebla; 1..3 = fuerza (ver fog_level_k). */
+static int s_fogArgLevel; static uint32_t s_fogArgRgb; static int16_t s_fogArgMul, s_fogArgOff;
 void gfx_citro3d_set_fog(int level, uint32_t rgb, int16_t mul, int16_t off) {
+    s_fogArgLevel = level; s_fogArgRgb = rgb; s_fogArgMul = mul; s_fogArgOff = off;
     if (level <= 0 || s_screen == 1) { c3d_fog_off(); return; }
     if (!s_fogLutValid || mul != s_fogMul || off != s_fogOff || level != s_fogLevel) {
         const float k = fog_level_k(level);
@@ -1170,6 +1268,7 @@ void gfx_citro3d_set_fog(int level, uint32_t rgb, int16_t mul, int16_t off) {
 }
 
 static void c3d_draw_triangles_impl(float buf_vbo[], size_t buf_vbo_len, size_t num_tris);
+static void c3d_tev_prepare(const struct ShaderProgram *prg, const InputInfo *iip);
 
 static void c3d_draw_triangles(float buf_vbo[], size_t buf_vbo_len, size_t num_tris) {
     uint64_t t0 = svcGetSystemTick();
@@ -1193,6 +1292,7 @@ static void c3d_draw_triangles_impl(float buf_vbo[], size_t buf_vbo_len, size_t 
     if (s_vboUsed + (int)nverts > VBO_MAX_VERTS) {
         static bool warned;
         if (!warned) { warned = true; printf("[C3D] búfer de vértices lleno\n"); }
+        g_c3dVboFull[0]++; s_vboFullLog[0]++;
         return;
     }
 
@@ -1276,33 +1376,528 @@ static void c3d_draw_triangles_impl(float buf_vbo[], size_t buf_vbo_len, size_t 
     }
 
     /* 3. Programar el combinador (solo si cambió) y dibujar. */
-    if (!s_tevCacheValid || s_tevCachePrg != prg ||
-        memcmp(&s_tevCacheInputs, &ii, sizeof(ii)) != 0) {
-        TevCacheEntry *e = s_tevc ? &s_tevc[tevc_hash(prg, &ii)] : NULL;
-        if (e != NULL && e->used && e->prg == prg &&
-            memcmp(&e->ii, &ii, sizeof(ii)) == 0) {
-            tevc_apply(e);
-        } else {
-            int k;
-            build_combiner(prg, &ii);
-            if (e != NULL) {
-                e->used = true;
-                e->prg = prg;
-                e->ii = ii;
-                for (k = 0; k < 6; k++) e->env[k] = *C3D_GetTexEnv(k);
-                e->bufMask = s_lastBufMask;
-                e->alphaTest = s_lastAlphaTest;
-            }
-            g_c3dTevBuilds++;
-        }
-        s_tevCachePrg = prg;
-        s_tevCacheInputs = ii;
-        s_tevCacheValid = true;
-    }
-    C3D_DrawArrays(GPU_TRIANGLES, s_vboUsed, (int)nverts);
+    vs_cpu_mode();
+    c3d_tev_prepare(prg, &ii);
+    { uint64_t td0 = svcGetSystemTick();
+      C3D_DrawArrays(GPU_TRIANGLES, s_vboUsed, (int)nverts);
+      g_c3dTkC3d += svcGetSystemTick() - td0; }
     g_c3dDraws++;
     g_c3dTris += (uint32_t)num_tris;
     s_vboUsed += (int)nverts;
+}
+
+/* Medidor "mio:" (14/12): dentro de mi renderer, por imagen.
+ *   comb  compilar combinadores nuevos (n = cuántos; ocup = la entrada de la
+ *         caché ya tenía otro combinador = choque)
+ *   aplic copiar uno de la caché (n)
+ *   c3d   C3D_DrawArrays (citro3d escribe el estado cambiado y el dibujo) */
+/* (las variables están arriba, junto a s_vbo2) */
+/* Combinador TEV para este dibujo (caché: casi siempre se repite). */
+static void c3d_tev_prepare(const struct ShaderProgram *prg, const InputInfo *iip) {
+    if (!s_tevCacheValid || s_tevCachePrg != prg ||
+        memcmp(&s_tevCacheInputs, iip, sizeof(*iip)) != 0) {
+        TevCacheEntry *e = s_tevc ? &s_tevc[tevc_hash(prg, iip)] : NULL;
+        uint64_t tt0 = svcGetSystemTick();
+        if (e != NULL && e->used && e->prg == prg &&
+            memcmp(&e->ii, iip, sizeof(*iip)) == 0) {
+            tevc_apply(e);
+            s_tevLastE = e;
+            g_c3dNApply++;
+            g_c3dTkApply += svcGetSystemTick() - tt0;
+        } else {
+            int k;
+            if (e != NULL && e->used) g_c3dNCollide++;
+            build_combiner(prg, iip);
+            if (e != NULL) {
+                e->used = true;
+                e->prg = prg;
+                e->ii = *iip;
+                for (k = 0; k < 6; k++) e->env[k] = *C3D_GetTexEnv(k);
+                e->bufMask = s_lastBufMask;
+                e->alphaTest = s_lastAlphaTest;
+                e->ser = ++s_tevcSer;
+                s_tevLastE = e;
+                memcpy(s_envShadow, e->env, sizeof(s_envShadow));
+                s_envShadowOk = true;
+            } else {
+                s_envShadowOk = false;
+                s_tevLastE = NULL;
+            }
+            s_bufShadow = s_lastBufMask;
+            s_atShadow = s_lastAlphaTest ? 1 : 0;
+            g_c3dTevBuilds++;
+            g_c3dTkBuild += svcGetSystemTick() - tt0;
+        }
+        s_tevCachePrg = prg;
+        s_tevCacheInputs = *iip;
+        s_tevCacheValid = true;
+    }
+}
+
+/* ---- Modo del shader de vértices ---------------------------------------
+ * CPU: formato float (12 por vértice), mvp = identidad, sin escalas.
+ * GPU: formato compacto (16 bytes), mvp/uv del lote, color/255 y caras
+ * ocultas que descarta la propia GPU. Solo se reenvía lo que cambia. */
+static void vs_cpu_mode(void) {
+    C3D_FVec *u;
+    if (s_vsMode == 0) return;
+    (void)u;
+    s_vsMode = 0;
+    C3D_BindProgram(&s_program);
+    C3D_SetAttrInfo(&s_attrCpu);
+    C3D_SetBufInfo(&s_bufCpu);
+    s_gpuMvpValid = false;
+    s_gpuUvValid = false;
+    if (s_gpuCull != 0) { C3D_CullFace(GPU_CULL_NONE); s_gpuCull = 0; }
+}
+
+extern int g_d3FarClamp;
+static C3D_BufInfo s_bufGpu3;   /* escenario compilado (s_vbo3) */
+static void c3dc_record(const int16_t *verts, size_t nverts, const InputInfo *ii,
+                        const struct ShaderProgram *prg, const float uv[8], int cull);
+static void vs_gpu_mode_b(const float mvp[8][4], const float uv[8], int cull, int which);
+static void vs_gpu_mode(const float mvp[8][4], const float uv[8], int cull) {
+    vs_gpu_mode_b(mvp, uv, cull, 1);
+}
+static void vs_gpu_mode_b(const float mvp[8][4], const float uv[8], int cull, int which) {
+    /* misc = (color/255, plano lejano: z <= w*y + z, fuente de uv1 = uv0) */
+    const float farK = g_d3FarClamp ? 0.9999f : 0.0f;
+    if (s_vsMode != which) {
+        if (s_vsMode != 1 && s_vsMode != 2) {
+            C3D_BindProgram(&s_programGpu);
+            C3D_SetAttrInfo(&s_attrGpu);
+            C3D_FixedAttribSet(3, 0.0f, 0.0f, 0.0f, 0.0f);
+            s_gpuFarK = -1.0f;
+            s_gpuMvpValid = false;
+            s_gpuUvValid = false;
+        }
+        s_vsMode = which;
+        C3D_SetBufInfo(which == 2 ? &s_bufGpu3 : &s_bufGpu);
+    }
+    if (farK != s_gpuFarK) {
+        s_gpuFarK = farK;
+        C3D_FVUnifSet(GPU_VERTEX_SHADER, s_uLocMisc, 1.0f / 255.0f, farK,
+                      g_d3FarClamp ? 0.0f : 1.0e6f, 1.0f);
+    }
+    if (!s_gpuMvpValid || memcmp(s_gpuMvp, mvp, sizeof(s_gpuMvp)) != 0) {
+        C3D_FVec *u = C3D_FVUnifWritePtr(GPU_VERTEX_SHADER, s_uLocMvp, 8);
+        int r;
+        for (r = 0; r < 8; r++) u[r] = FVec4_New(mvp[r][0], mvp[r][1], mvp[r][2], mvp[r][3]);
+        memcpy(s_gpuMvp, mvp, sizeof(s_gpuMvp));
+        s_gpuMvpValid = true;
+    }
+    if (!s_gpuUvValid || memcmp(s_gpuUv, uv, sizeof(s_gpuUv)) != 0) {
+        C3D_FVUnifSet(GPU_VERTEX_SHADER, s_uLocUvA, uv[0], uv[1], uv[2], uv[3]);
+        C3D_FVUnifSet(GPU_VERTEX_SHADER, s_uLocUvB, uv[4], uv[5], uv[6], uv[7]);
+        memcpy(s_gpuUv, uv, sizeof(s_gpuUv));
+        s_gpuUvValid = true;
+    }
+    if (cull != s_gpuCull) {
+        /* 1 = descartar las caras "de espaldas" (horario en coordenadas de
+         * OpenGL, igual que el frontend), 2 = al revés (espejo). */
+        C3D_CullFace(cull == 1 ? GPU_CULL_BACK_CCW : cull == 2 ? GPU_CULL_FRONT_CCW : GPU_CULL_NONE);
+        s_gpuCull = cull;
+    }
+}
+
+/* =====================================================================
+ *  ESCENARIO COMPILADO (14/12/2026)
+ * =====================================================================
+ * El frontend graba los dibujos de un trozo de pista una vez (vértices en
+ * s_vbo3, fijo en memoria lineal, + todo el estado de cada dibujo) y en las
+ * imágenes siguientes los repite sin recorrer la lista del juego.
+ *   gfx_c3dc_rec_begin / gfx_c3dc_rec_end   grabar (lo llama gfx_pc_dkr.c)
+ *   gfx_c3dc_ok                             ¿siguen vivas sus texturas?
+ *   gfx_c3dc_replay                         repetir con la matriz actual
+ * Si se llena el búfer o la lista de dibujos, se vacía todo al empezar la
+ * siguiente imagen (la GPU ya terminó la anterior) y cambia la "época": el
+ * frontend vuelve a grabar. */
+#define C3DC_VBO_VERTS 65536          /* 1 MB */
+#define C3DC_MAX_RECS  6144   /* 14/12: + karts (A2.2) */
+typedef struct {
+    const struct ShaderProgram *prg;
+    InputInfo ii;
+    uint32_t tex[2], gen[2], param[2];
+    bool depth[4];
+    uint16_t zmode;
+    int blend;
+    int cull;
+    float uv[8];
+    int fogLevel; uint32_t fogRgb; int16_t fogMul, fogOff;
+    int rgbIsAlpha;   /* color por vértice: rgb = alfa (lo usa el frontend en A2.2) */
+    int first, count;
+    /* 14/12: combinador ya resuelto (no entra en las comparaciones, que
+     * llegan hasta "first"). Vale mientras tevE->ser == tevSer. */
+    TevCacheEntry *tevE;
+    uint32_t tevSer;
+} C3dcRec;
+static int16_t *s_vbo3;
+static int s_vbo3Used;
+static C3dcRec *s_c3dc;
+static int s_c3dcN;
+static bool s_c3dcRecOn, s_c3dcRecFail, s_c3dcResetPending;
+static bool s_c3dcRecStateOnly;   /* A2.2: grabar solo el estado (sin vértices ni juntar) */
+int g_d3RecRgbIsAlpha;            /* lo pone el frontend antes de cada dibujo compacto */
+static int s_c3dcRecStart;
+static uint32_t s_c3dcEpoch = 1;
+uint32_t g_c3dcDraws, g_c3dcFull;
+
+uint32_t gfx_c3dc_epoch(void) { return s_c3dcEpoch; }
+int gfx_c3dc_vbo_kb(void) { return s_vbo3Used * 16 / 1024; }
+int gfx_c3dc_recs(void) { return s_c3dcN; }
+
+static bool c3dc_alloc(void) {
+    if (s_vbo3 != NULL && s_c3dc != NULL) return true;
+    if (!g_c3dGpuVtxOk) return false;
+    if (s_vbo3 == NULL) {
+        s_vbo3 = (int16_t *)linearAlloc(16u * C3DC_VBO_VERTS);
+        if (s_vbo3 == NULL) { printf("[C3D] sin memoria para el escenario compilado\n"); return false; }
+        BufInfo_Init(&s_bufGpu3);
+        if (BufInfo_Add(&s_bufGpu3, s_vbo3, 16, 3, 0x210) < 0) {
+            linearFree(s_vbo3); s_vbo3 = NULL; return false;
+        }
+    }
+    if (s_c3dc == NULL) {
+        s_c3dc = (C3dcRec *)malloc(sizeof(C3dcRec) * C3DC_MAX_RECS);
+        if (s_c3dc == NULL) return false;
+    }
+    return true;
+}
+
+/* Al empezar una imagen: vaciar si se pidió (nadie usa ya esos vértices). */
+static void c3dc_frame_start(void) {
+    if (s_c3dcResetPending) {
+        s_c3dcResetPending = false;
+        s_vbo3Used = 0;
+        s_c3dcN = 0;
+        s_c3dcEpoch++;
+    }
+    s_c3dcRecOn = false;
+}
+
+int gfx_c3dc_rec_begin(void) {
+    if (s_c3dcResetPending || !c3dc_alloc()) return 0;
+    s_c3dcRecOn = true;
+    s_c3dcRecStateOnly = false;
+    s_c3dcRecFail = false;
+    s_c3dcRecStart = s_c3dcN;
+    return 1;
+}
+
+/* A2.2 (karts): grabar solo el estado de cada dibujo, uno por lote. */
+int gfx_c3dc_rec_begin_state(void) {
+    if (!gfx_c3dc_rec_begin()) return 0;
+    s_c3dcRecStateOnly = true;
+    return 1;
+}
+
+/* Devuelve 1 si la grabación es buena (*start, *count = sus dibujos). */
+int gfx_c3dc_rec_end(int *start, int *count) {
+    bool ok = s_c3dcRecOn && !s_c3dcRecFail;
+    s_c3dcRecOn = false;
+    if (!ok) {
+        s_c3dcN = s_c3dcRecStart;  /* descartar (los vértices quedan hasta vaciar) */
+        return 0;
+    }
+    *start = s_c3dcRecStart;
+    *count = s_c3dcN - s_c3dcRecStart;
+    return 1;
+}
+
+static void c3dc_record(const int16_t *verts, size_t nverts, const InputInfo *ii,
+                        const struct ShaderProgram *prg, const float uv[8], int cull) {
+    C3dcRec r;
+    int u;
+    if (!s_c3dcRecOn || s_c3dcRecFail) return;
+    if (s_screen != 0 || s_vbo3 == NULL || s_c3dc == NULL) { s_c3dcRecFail = true; return; }
+    if ((!s_c3dcRecStateOnly && s_vbo3Used + (int)nverts > C3DC_VBO_VERTS) || s_c3dcN >= C3DC_MAX_RECS) {
+        /* lleno: se vacía todo en la próxima imagen */
+        s_c3dcRecFail = true;
+        s_c3dcResetPending = true;
+        g_c3dcFull++;
+        return;
+    }
+    memset(&r, 0, sizeof(r));
+    r.prg = prg;
+    r.ii = *ii;
+    for (u = 0; u < 2; u++) {
+        uint32_t id = s_boundTex[u];
+        if (id != 0 && id < s_texNext && s_tex[id].loaded) {
+            r.tex[u] = id;
+            r.gen[u] = s_tex[id].gen;
+            r.param[u] = s_tex[id].tex.param;
+        }
+    }
+    memcpy(r.depth, s_lastDepth, sizeof(r.depth));
+    r.zmode = s_lastZmode;
+    r.blend = s_lastBlendMode;
+    r.cull = cull;
+    memcpy(r.uv, uv, sizeof(r.uv));
+    r.fogLevel = s_fogArgLevel; r.fogRgb = s_fogArgRgb;
+    r.fogMul = s_fogArgMul; r.fogOff = s_fogArgOff;
+    r.rgbIsAlpha = g_d3RecRgbIsAlpha;
+    if (s_c3dcRecStateOnly) {
+        /* Solo estado: los vértices cambian en cada imagen (karts). */
+        r.first = 0;
+        r.count = (int)nverts;
+        s_c3dc[s_c3dcN++] = r;
+        return;
+    }
+    r.first = s_vbo3Used;
+    r.count = (int)nverts;
+    memcpy(s_vbo3 + (size_t)s_vbo3Used * 8, verts, nverts * 16u);
+    GSPGPU_FlushDataCache(s_vbo3 + (size_t)s_vbo3Used * 8, nverts * 16u);
+    s_vbo3Used += (int)nverts;
+    /* Juntar con el anterior si todo el estado es igual y van seguidos. */
+    if (s_c3dcN > s_c3dcRecStart) {
+        C3dcRec *p = &s_c3dc[s_c3dcN - 1];
+        if (p->first + p->count == r.first &&
+            memcmp(p, &r, offsetof(C3dcRec, first)) == 0) {
+            p->count += r.count;
+            return;
+        }
+    }
+    s_c3dc[s_c3dcN++] = r;
+}
+
+/* 14/12 diagnóstico "sok": por qué un grabado no vale. 0 época/vaciado,
+ * 1 textura borrada o sin cargar, 2 textura reemplazada (gen distinta). */
+uint32_t g_c3dcOkWhy[3];
+int gfx_c3dc_ok(int start, int count, uint32_t epoch) {
+    int i, u;
+    if (epoch != s_c3dcEpoch || s_c3dcResetPending || s_c3dc == NULL) { g_c3dcOkWhy[0]++; return 0; }
+    if (start < 0 || count <= 0 || start + count > s_c3dcN) return 0;
+    for (i = start; i < start + count; i++) {
+        const C3dcRec *r = &s_c3dc[i];
+        for (u = 0; u < 2; u++) {
+            uint32_t id = r->tex[u];
+            if (id == 0) continue;
+            if (id >= s_texNext || !s_tex[id].loaded) { g_c3dcOkWhy[1]++; return 0; }
+            if (s_tex[id].gen != r->gen[u]) { g_c3dcOkWhy[2]++; return 0; }
+        }
+    }
+    return 1;
+}
+
+/* Estado que el frontend cree puesto: se guarda antes de repetir dibujos
+ * grabados y se restaura después (el frontend no se entera). */
+static struct {
+    const struct ShaderProgram *prg;
+    bool depth[4];
+    uint16_t zmode;
+    bool haveDepth;
+    int blend;
+    uint32_t tex[2], param[2];
+    bool on;
+} s_c3dcSave;
+static void c3dc_save(void) {
+    int u;
+    s_c3dcSave.prg = s_curShader;
+    memcpy(s_c3dcSave.depth, s_lastDepth, sizeof(s_c3dcSave.depth));
+    s_c3dcSave.zmode = s_lastZmode;
+    s_c3dcSave.haveDepth = s_haveDepth;
+    s_c3dcSave.blend = s_lastBlendMode;
+    for (u = 0; u < 2; u++) {
+        s_c3dcSave.tex[u] = s_boundTex[u];
+        s_c3dcSave.param[u] = 0;
+        if (s_boundTex[u] && s_boundTex[u] < s_texNext && s_tex[s_boundTex[u]].loaded)
+            s_c3dcSave.param[u] = s_tex[s_boundTex[u]].tex.param;
+    }
+    s_c3dcSave.on = true;
+}
+extern int g_d3Fine;   /* gfx_pc_dkr.c: medidores finos solo en modo técnico */
+#define C3TK() (g_d3Fine ? svcGetSystemTick() : 0)
+uint64_t g_c3dcApTk[4];   /* medidor kest: 0 niebla, 1 profundidad+mezcla, 2 texturas, 3 combinador */
+static void c3dc_apply(const C3dcRec *r) {
+    int u;
+    uint64_t a0 = C3TK(), a1, a2, a3;
+    gfx_citro3d_set_fog(r->fogLevel, r->fogRgb, r->fogMul, r->fogOff);
+    a1 = C3TK();
+    if (!s_haveDepth || memcmp(s_lastDepth, r->depth, sizeof(r->depth)) != 0 ||
+        s_lastZmode != r->zmode)
+        c3d_set_depth_mode(r->depth[0], r->depth[1], r->depth[2], r->depth[3], r->zmode);
+    if (s_lastBlendMode != r->blend && r->blend >= 0)
+        c3d_set_blend_mode((enum GfxBlendMode)r->blend);
+    a2 = C3TK();
+    for (u = 0; u < 2; u++) {
+        if (r->tex[u] == 0) continue;
+        s_tex[r->tex[u]].tex.param = r->param[u];
+        c3d_bind_tex(u, &s_tex[r->tex[u]].tex);
+    }
+    a3 = C3TK();
+    s_curShader = (struct ShaderProgram *)r->prg;
+    {
+        C3dcRec *rw = (C3dcRec *)r;
+        TevCacheEntry *e = rw->tevE;
+        if (e != NULL && e->used && e->ser == rw->tevSer && e->prg == r->prg) {
+            /* Rápido: sin huella ni comparar las entradas (136 bytes). */
+            tevc_apply(e);
+            s_tevLastE = e;
+            s_tevCachePrg = r->prg;
+            s_tevCacheInputs = r->ii;
+            s_tevCacheValid = true;
+            g_c3dNApply++;
+        } else {
+            c3d_tev_prepare(r->prg, &r->ii);
+            rw->tevE = s_tevLastE;
+            rw->tevSer = s_tevLastE != NULL ? s_tevLastE->ser : 0;
+        }
+    }
+    g_c3dcApTk[0] += a1 - a0; g_c3dcApTk[1] += a2 - a1; g_c3dcApTk[2] += a3 - a2;
+    g_c3dcApTk[3] += C3TK() - a3;
+}
+static void c3dc_restore(void) {
+    int u;
+    if (!s_c3dcSave.on) return;
+    s_c3dcSave.on = false;
+    s_curShader = (struct ShaderProgram *)s_c3dcSave.prg;
+    if (s_c3dcSave.haveDepth && (memcmp(s_lastDepth, s_c3dcSave.depth, sizeof(s_c3dcSave.depth)) != 0 ||
+                                 s_lastZmode != s_c3dcSave.zmode))
+        c3d_set_depth_mode(s_c3dcSave.depth[0], s_c3dcSave.depth[1], s_c3dcSave.depth[2],
+                           s_c3dcSave.depth[3], s_c3dcSave.zmode);
+    if (s_c3dcSave.blend >= 0 && s_lastBlendMode != s_c3dcSave.blend)
+        c3d_set_blend_mode((enum GfxBlendMode)s_c3dcSave.blend);
+    for (u = 0; u < 2; u++) {
+        uint32_t id = s_c3dcSave.tex[u];
+        if (id && id < s_texNext && s_tex[id].loaded) {
+            s_tex[id].tex.param = s_c3dcSave.param[u];
+            c3d_bind_tex(u, &s_tex[id].tex);
+        }
+    }
+}
+
+void gfx_c3dc_replay(int start, int count, const float mvp[8][4]) {
+    int i;
+    uint64_t t0 = svcGetSystemTick();
+    if (!s_inFrame || s_vbo3 == NULL) return;
+    c3dc_save();
+    for (i = start; i < start + count; i++) {
+        const C3dcRec *r = &s_c3dc[i];
+        c3dc_apply(r);
+        vs_gpu_mode_b(mvp, r->uv, r->cull, 2);
+        {
+            uint64_t td0 = svcGetSystemTick();
+            C3D_DrawArrays(GPU_TRIANGLES, r->first, r->count);
+            g_c3dTkC3d += svcGetSystemTick() - td0;
+        }
+        g_c3dDraws++;
+        g_c3dcDraws++;
+        g_c3dTris += (uint32_t)(r->count / 3);
+    }
+    c3dc_restore();
+    g_c3dTicksDraw += svcGetSystemTick() - t0;
+}
+
+/* ---- A2.2: estado grabado + vértices de ESTA imagen (karts) ---------- */
+void gfx_c3dc_dyn_begin(void) { if (s_inFrame) c3dc_save(); }
+void gfx_c3dc_dyn_end(void) { c3dc_restore(); }
+/* Datos de un dibujo grabado que necesita el frontend para escribir vértices. */
+int gfx_c3dc_rec_info(int idx, int *varyRgb, int *varyAlpha, int *rgbIsAlpha) {
+    if (s_c3dc == NULL || idx < 0 || idx >= s_c3dcN) return 0;
+    *varyRgb = s_c3dc[idx].ii.varyRgb;
+    *varyAlpha = s_c3dc[idx].ii.varyAlpha;
+    *rgbIsAlpha = s_c3dc[idx].rgbIsAlpha;
+    return 1;
+}
+uint64_t g_c3dcDynTk[3];
+/* ¿Dos dibujos grabados con exactamente el mismo estado? (medidor krep) */
+int gfx_c3dc_same_state(int a, int b) {
+    if (s_c3dc == NULL || a < 0 || b < 0 || a >= s_c3dcN || b >= s_c3dcN) return 0;
+    return memcmp(&s_c3dc[a], &s_c3dc[b], offsetof(C3dcRec, first)) == 0;
+}
+void gfx_c3dc_dyn_draw(int idx, const int16_t *verts, size_t nverts, const float mvp[8][4]) {
+    const C3dcRec *r;
+    uint64_t t0 = svcGetSystemTick();
+    if (!s_inFrame || s_c3dc == NULL || idx < 0 || idx >= s_c3dcN || nverts == 0) return;
+    if (s_vbo2Used + (int)nverts > VBO2_MAX_VERTS) { g_c3dVboFull[1]++; s_vboFullLog[1]++; return; }
+    r = &s_c3dc[idx];
+    c3dc_apply(r);
+    uint64_t t1 = C3TK();
+    memcpy(s_vbo2 + (size_t)s_vbo2Used * 8, verts, nverts * 16u);
+    vs_gpu_mode_b(mvp, r->uv, r->cull, 1);
+    uint64_t t2 = svcGetSystemTick();
+    {
+        C3D_DrawArrays(GPU_TRIANGLES, s_vbo2Used, (int)nverts);
+        g_c3dTkC3d += svcGetSystemTick() - t2;
+    }
+    {   /* medidor kenv: 0 estado grabado, 1 copia+uniforms, 2 C3D_DrawArrays */
+        uint64_t t3 = C3TK();
+        if (g_d3Fine) { g_c3dcDynTk[0] += t1 - t0; g_c3dcDynTk[1] += t2 - t1; g_c3dcDynTk[2] += t3 - t2; }
+    }
+    s_vbo2Used += (int)nverts;
+    g_c3dDraws++;
+    g_c3dcDraws++;
+    g_c3dTris += (uint32_t)(nverts / 3);
+    g_c3dTicksDraw += svcGetSystemTick() - t0;
+}
+
+/*
+ * VÉRTICES POR GPU: el frontend manda los vértices tal cual los guarda el
+ * juego (16 bytes) y la matriz del lote; la transformación, el recorte del
+ * plano cercano y el descarte de caras ocultas los hace la GPU.
+ *   mvp  filas de la matriz (ya con espejo y ampliación del viewport)
+ *   uv   escala u, escala v, desplazamiento u, desplazamiento v (tex 0 y 1)
+ *   cull 0 ninguna, 1 espaldas, 2 frente
+ */
+void gfx_citro3d_draw_gpu(const int16_t *verts, size_t nverts,
+                          int varyRgb, int varyAlpha, const float in[8][4],
+                          const float mvp[8][4], const float uv[8], int cull) {
+    const struct ShaderProgram *prg = s_curShader;
+    InputInfo ii;
+    size_t v;
+    uint64_t t0 = svcGetSystemTick();
+    if (!s_inFrame || prg == NULL || nverts == 0 || !g_c3dGpuVtxOk) return;
+    if (s_vbo2Used + (int)nverts > VBO2_MAX_VERTS) {
+        static bool warned;
+        if (!warned) { warned = true; printf("[C3D] búfer compacto lleno\n"); }
+        g_c3dVboFull[1]++; s_vboFullLog[1]++;
+        return;
+    }
+    memset(&ii, 0, sizeof(ii));
+    ii.varyRgb = varyRgb;
+    ii.varyAlpha = varyAlpha;
+    memcpy(ii.in, in, sizeof(ii.in));
+
+    if (s_screen == 1 && s_curSec != SEC_NONE) {
+        /* Recuadro de la sección inferior: aquí hace falta la posición en
+         * pantalla, así que se transforma en la CPU (pocos vértices). */
+        BottomSection *b = &s_sec[s_curSec];
+        for (v = 0; v < nverts; v++) {
+            const int16_t *p = verts + v * 8;
+            const int mb = p[3] == 4 ? 4 : 0;   /* matriz A o B */
+            float x = p[0], y = p[1], z = p[2];
+            float cx = mvp[mb + 0][0] * x + mvp[mb + 0][1] * y + mvp[mb + 0][2] * z + mvp[mb + 0][3];
+            float cy = mvp[mb + 1][0] * x + mvp[mb + 1][1] * y + mvp[mb + 1][2] * z + mvp[mb + 1][3];
+            float w  = mvp[mb + 3][0] * x + mvp[mb + 3][1] * y + mvp[mb + 3][2] * z + mvp[mb + 3][3];
+            float nx, ny;
+            if (!(w > 0.0f)) continue;
+            nx = (s_vpSx * cx + s_vpBx * w) / w;
+            ny = (s_vpSy * cy + s_vpBy * w) / w;
+            if (!b->measured) {
+                b->bx0 = b->bx1 = nx; b->by0 = b->by1 = ny;
+                b->measured = true;
+            } else {
+                if (nx < b->bx0) b->bx0 = nx;
+                if (nx > b->bx1) b->bx1 = nx;
+                if (ny < b->by0) b->by0 = ny;
+                if (ny > b->by1) b->by1 = ny;
+            }
+        }
+    }
+
+    memcpy(s_vbo2 + (size_t)s_vbo2Used * 8, verts, nverts * 16u);
+    c3dc_record(verts, nverts, &ii, prg, uv, cull);
+    vs_gpu_mode(mvp, uv, cull);
+    c3d_tev_prepare(prg, &ii);
+    { uint64_t td0 = svcGetSystemTick();
+      C3D_DrawArrays(GPU_TRIANGLES, s_vbo2Used, (int)nverts);
+      g_c3dTkC3d += svcGetSystemTick() - td0; }
+    g_c3dDraws++;
+    g_c3dGpuDraws++;
+    g_c3dGpuVerts += (uint32_t)nverts;
+    g_c3dTris += (uint32_t)(nverts / 3u);
+    s_vbo2Used += (int)nverts;
+    g_c3dTicksDraw += svcGetSystemTick() - t0;
 }
 
 /*
@@ -1322,6 +1917,7 @@ void gfx_citro3d_draw_direct(const float *verts, size_t nverts,
     if (s_vboUsed + (int)nverts > VBO_MAX_VERTS) {
         static bool warned;
         if (!warned) { warned = true; printf("[C3D] búfer de vértices lleno\n"); }
+        g_c3dVboFull[0]++; s_vboFullLog[0]++;
         return;
     }
     memset(&ii, 0, sizeof(ii));
@@ -1352,30 +1948,11 @@ void gfx_citro3d_draw_direct(const float *verts, size_t nverts,
     memcpy(s_vbo + (size_t)s_vboUsed * VTX_FLOATS, verts,
            nverts * VTX_FLOATS * sizeof(float));
 
-    if (!s_tevCacheValid || s_tevCachePrg != prg ||
-        memcmp(&s_tevCacheInputs, &ii, sizeof(ii)) != 0) {
-        TevCacheEntry *e = s_tevc ? &s_tevc[tevc_hash(prg, &ii)] : NULL;
-        if (e != NULL && e->used && e->prg == prg &&
-            memcmp(&e->ii, &ii, sizeof(ii)) == 0) {
-            tevc_apply(e);
-        } else {
-            int k;
-            build_combiner(prg, &ii);
-            if (e != NULL) {
-                e->used = true;
-                e->prg = prg;
-                e->ii = ii;
-                for (k = 0; k < 6; k++) e->env[k] = *C3D_GetTexEnv(k);
-                e->bufMask = s_lastBufMask;
-                e->alphaTest = s_lastAlphaTest;
-            }
-            g_c3dTevBuilds++;
-        }
-        s_tevCachePrg = prg;
-        s_tevCacheInputs = ii;
-        s_tevCacheValid = true;
-    }
-    C3D_DrawArrays(GPU_TRIANGLES, s_vboUsed, (int)nverts);
+    vs_cpu_mode();
+    c3d_tev_prepare(prg, &ii);
+    { uint64_t td0 = svcGetSystemTick();
+      C3D_DrawArrays(GPU_TRIANGLES, s_vboUsed, (int)nverts);
+      g_c3dTkC3d += svcGetSystemTick() - td0; }
     g_c3dDraws++;
     g_c3dTris += (uint32_t)(nverts / 3u);
     s_vboUsed += (int)nverts;
@@ -1491,6 +2068,7 @@ static void draw_bottom_background(void) {
     float *o;
     int i;
     if (s_vboUsed + 6 > VBO_MAX_VERTS) return;
+    vs_cpu_mode();
     c3d_fog_off();
     C3D_FrameDrawOn(s_targetBot);
     C3D_SetViewport(0, 0, 240, 320);
@@ -1527,6 +2105,7 @@ static void draw_bottom_background(void) {
     /* Volver a la pantalla superior con el estado del frontend. */
     C3D_FrameDrawOn(s_target);
     s_tevCacheValid = false;
+    c3d_shadow_reset();
     if (s_boundTex[0] && s_boundTex[0] < s_texNext && s_tex[s_boundTex[0]].loaded)
         C3D_TexBind(0, &s_tex[s_boundTex[0]].tex);
     if (s_lastBlendMode >= 0) c3d_set_blend_mode((enum GfxBlendMode)s_lastBlendMode);
@@ -1540,6 +2119,7 @@ static void draw_bottom_background(void) {
 static void section_fit(int sec) {
     BottomSection *b = &s_sec[sec];
     float w, h, cx, cy, S, tcx, tcy, tw, th, a;
+    if (sec == SEC_WEAPON && s_ranksTtl > 0) s_ranksTtl--;
     if (!b->measured) return;
     b->measured = false;
     w = b->bx1 - b->bx0;
@@ -1574,6 +2154,16 @@ static void section_fit(int sec) {
         if (th / h < S) S = th / h;
         if (S > 3.0f) S = 3.0f;
         if (S < 1.0f) S = 1.0f;
+    } else if (sec == SEC_RANKS) {
+        /* 20/12: posiciones: columna estrecha pegada al borde izquierdo, todo
+         * el alto (con 8 corredores se achica; nunca más de 2x). */
+        tcx = -0.86f; tcy = 0.0f;
+        tw = 0.26f; th = 2.3f;
+        S = tw / w;
+        if (th / h < S) S = th / h;
+        if (S > 2.0f) S = 2.0f;
+        if (S < 0.4f) S = 0.4f;
+        s_ranksTtl = 30;
     } else if (sec == SEC_BALLOON) {
         /* Icono de globo: arriba a la izquierda. */
         tcx = -0.80f; tcy = 0.80f;
@@ -1588,8 +2178,9 @@ static void section_fit(int sec) {
         b->haveFit = true;
         return;
     } else {
-        /* Objeto: mitad izquierda, tamaño fijo (su animación se respeta). */
-        tcx = -0.5f; tcy = 0.0f;
+        /* Objeto: mitad izquierda, tamaño fijo (su animación se respeta).
+         * 20/12: con la columna de posiciones, un poco más al centro. */
+        tcx = s_ranksTtl > 0 ? -0.40f : -0.5f; tcy = 0.0f;
         S = 1.7f;
     }
     a = b->haveFit ? 0.25f : 1.0f; /* suavizado para que no tiemble */
@@ -1599,13 +2190,28 @@ static void section_fit(int sec) {
     b->haveFit = true;
 }
 
+static void set_post_matrix(void);
+static void c3d_zoom_hook(int cy, int z10) {
+    if (!s_inFrame) return;
+    if (cy & 0x10000) { s_zoomCx = (float)(cy & 0xFFFF); return; }  /* marca 0x3D59 */
+    s_zoom = (z10 > 10 && z10 <= 40) ? z10 / 10.0f : 1.0f;
+    s_zoomCy = (float)cy;
+    if (s_zoom == 1.0f) s_zoomCx = 160.0f;
+    set_post_matrix();
+}
+
 static void c3d_screen_hook(int code) {
     int bottom, sec;
     if (!s_inFrame || s_targetBot == NULL) return;
     sec = (code == 3) ? SEC_MINIMAP : (code == 5) ? SEC_WEAPON :
           (code == 7) ? SEC_PANEL : (code == 9) ? SEC_BALLOON :
-          (code == 11) ? SEC_BALNUM : (code == 13) ? SEC_STATUS : SEC_NONE;
+          (code == 11) ? SEC_BALNUM : (code == 13) ? SEC_STATUS :
+          (code == 15) ? SEC_RANKS : SEC_NONE;
     bottom = code != 0;
+    s_botFull = (code == 0x21);
+    s_zoom = 1.0f;
+    s_zoomCx = 160.0f;
+    if (code == 0x21) s_netuiGame = true;
     if (s_curSec != SEC_NONE && sec != s_curSec) {
         section_fit(s_curSec);
     }
@@ -1635,12 +2241,20 @@ static void set_post_matrix(void) {
      *   3. Z de OpenGL [-w, w] -> Z de la PICA [0, -w]:  z' = -0.5 z - 0.5 w
      * FVec4_New(x, y, z, w) ya ordena los componentes como espera la PICA. */
     C3D_FVec *u = C3D_FVUnifWritePtr(GPU_VERTEX_SHADER, s_uLocPost, 4);
-    const float ys = (s_screen == 1) ? BOT_Y_SCALE : 1.0f;
+    const float ys = (s_screen == 1 && !s_botFull) ? BOT_Y_SCALE : 1.0f;
     float S = 1.0f, Tx = 0.0f, Ty = 0.0f;
     if (s_screen == 1 && s_curSec > SEC_NONE && s_sec[s_curSec].haveFit) {
         S = s_sec[s_curSec].S;
         Tx = s_sec[s_curSec].Tx;
         Ty = s_sec[s_curSec].Ty;
+    }
+    if (s_screen == 1 && s_zoom != 1.0f) {
+        /* 19/12: ampliar alrededor del centro en X y de la fila s_zoomCy. */
+        const float yc = 1.0f - s_zoomCy / 120.0f;
+        const float xc = s_zoomCx / 160.0f - 1.0f;
+        S *= s_zoom;
+        Tx = Tx * s_zoom + (1.0f - s_zoom) * xc;
+        Ty = Ty * s_zoom + (1.0f - s_zoom) * yc;
     }
     u[0] = FVec4_New(0.0f, s_vpSy * S * ys, 0.0f, (s_vpBy * S + Ty) * ys);
     u[1] = FVec4_New(-s_vpSx * S, 0.0f, 0.0f, -(s_vpBx * S + Tx));
@@ -1672,6 +2286,18 @@ static bool c3d_init(void) {
     shaderProgramSetVsh(&s_program, &s_dvlb->DVLE[0]);
     C3D_BindProgram(&s_program);
     s_uLocPost = shaderInstanceGetUniformLocation(s_program.vertexShader, "post");
+    /* Segundo programa (vértices por GPU), si el .shbin lo trae. El primero
+     * sigue siendo el de siempre: con el modo apagado nada cambia. */
+    if (s_dvlb->numDVLE >= 2) {
+        shaderProgramInit(&s_programGpu);
+        shaderProgramSetVsh(&s_programGpu, &s_dvlb->DVLE[1]);
+        s_uLocMvp  = shaderInstanceGetUniformLocation(s_programGpu.vertexShader, "mvp");
+        s_uLocUvA  = shaderInstanceGetUniformLocation(s_programGpu.vertexShader, "uvA");
+        s_uLocUvB  = shaderInstanceGetUniformLocation(s_programGpu.vertexShader, "uvB");
+        s_uLocMisc = shaderInstanceGetUniformLocation(s_programGpu.vertexShader, "misc");
+        if (shaderInstanceGetUniformLocation(s_programGpu.vertexShader, "post") != s_uLocPost)
+            s_uLocMvp = -1; /* "post" debe estar en el mismo sitio en los dos */
+    }
 
     attr = C3D_GetAttrInfo();
     AttrInfo_Init(attr);
@@ -1679,6 +2305,14 @@ static bool c3d_init(void) {
     AttrInfo_AddLoader(attr, 1, GPU_FLOAT, 4); /* color */
     AttrInfo_AddLoader(attr, 2, GPU_FLOAT, 2); /* uv0 */
     AttrInfo_AddLoader(attr, 3, GPU_FLOAT, 2); /* uv1 */
+    s_attrCpu = *attr;
+    /* Formato compacto (vértices por GPU): pos int16 x4, color u8 x4,
+     * u/v int16 x2; la entrada v3 (uv1) queda fija a 0 (no se usa). */
+    AttrInfo_Init(&s_attrGpu);
+    AttrInfo_AddLoader(&s_attrGpu, 0, GPU_SHORT, 4);
+    AttrInfo_AddLoader(&s_attrGpu, 1, GPU_UNSIGNED_BYTE, 4);
+    AttrInfo_AddLoader(&s_attrGpu, 2, GPU_SHORT, 2);
+    AttrInfo_AddFixed(&s_attrGpu, 3);
 
     s_vbo = (float *)linearAlloc(sizeof(float) * VTX_FLOATS * VBO_MAX_VERTS);
     if (s_vbo == NULL) {
@@ -1688,6 +2322,18 @@ static bool c3d_init(void) {
     buf = C3D_GetBufInfo();
     BufInfo_Init(buf);
     BufInfo_Add(buf, s_vbo, sizeof(float) * VTX_FLOATS, 4, 0x3210);
+    s_bufCpu = *buf;
+
+    s_vbo2 = (int16_t *)linearAlloc(16u * VBO2_MAX_VERTS);
+    g_c3dGpuVtxOk = 0;
+    if (s_vbo2 != NULL && s_uLocMvp >= 0 && s_uLocUvA >= 0 && s_uLocUvB >= 0 &&
+        s_uLocMisc >= 0) {
+        BufInfo_Init(&s_bufGpu);
+        if (BufInfo_Add(&s_bufGpu, s_vbo2, 16, 3, 0x210) >= 0) g_c3dGpuVtxOk = 1;
+    }
+    if (!g_c3dGpuVtxOk) printf("[C3D] vertices por GPU no disponibles\n");
+    s_vsMode = -1;
+    vs_cpu_mode();
 
     s_tevc = (TevCacheEntry *)calloc(TEVC_SIZE, sizeof(TevCacheEntry));
 
@@ -1701,6 +2347,7 @@ static bool c3d_init(void) {
             C3D_RenderTargetSetOutput(s_targetBot, GFX_BOTTOM, GFX_LEFT, DISPLAY_TRANSFER_FLAGS);
             s_bgReady = true;
             g_dkr3dsScreenHook = c3d_screen_hook;
+            g_dkr3dsZoomHook = c3d_zoom_hook;
         } else {
             if (s_targetBot) { C3D_RenderTargetDelete(s_targetBot); s_targetBot = NULL; }
             printf("[C3D] no se pudo preparar la pantalla inferior\n");
@@ -1737,9 +2384,21 @@ static bool c3d_start_frame(void) {
         g_c3dFrames++;
     }
     s_inFrame = true;
+    {   /* diagnóstico de arranque (14/12): las 3 primeras imágenes */
+        static int s_dbgFrames;
+        if (s_dbgFrames < 3) { s_dbgFrames++; printf("[C3D] imagen %d: empieza\n", s_dbgFrames); }
+    }
     s_vboUsed = 0;
+    s_vbo2Used = 0;
+    c3d_shadow_reset();
+    s_tevCacheValid = false;
+    c3dc_frame_start();
     s_screen = 0;
     s_curSec = SEC_NONE;
+    s_botFull = false;     /* 19/12 */
+    s_zoom = 1.0f;
+    s_zoomCx = 160.0f;
+    s_netuiGame = false;
     C3D_RenderTargetClear(s_target, C3D_CLEAR_ALL, 0x000000FF, 0x00FFFFFF);
     if (s_bgReady) {
         C3D_RenderTargetClear(s_targetBot, C3D_CLEAR_ALL, 0x000000FF, 0x00FFFFFF);
@@ -1747,6 +2406,8 @@ static bool c3d_start_frame(void) {
     }
     C3D_FrameDrawOn(s_target);
     C3D_BindProgram(&s_program);
+    s_vsMode = -1;
+    vs_cpu_mode();
     set_post_matrix();
     C3D_CullFace(GPU_CULL_NONE);
     C3D_DepthMap(true, -1.0f, 0.0f);
@@ -1831,6 +2492,7 @@ static void draw_fps_overlay(void) {
     if (!g_p3dsShowFps || s_targetBot == NULL || !s_bgReady) return;
     if (s_vboUsed + 600 > VBO_MAX_VERTS) return;
 
+    vs_cpu_mode();
     c3d_fog_off();
     C3D_FrameDrawOn(s_targetBot);
     C3D_SetViewport(0, 0, 240, 320);
@@ -1867,6 +2529,7 @@ static void draw_fps_overlay(void) {
     C3D_DrawArrays(GPU_TRIANGLES, s_vboUsed, n);
     s_vboUsed += n;
     s_tevCacheValid = false;
+    c3d_shadow_reset();
 }
 
 
@@ -1879,6 +2542,7 @@ static void draw_fps_overlay(void) {
 typedef struct { char c; uint8_t row[7]; } NetGlyph;
 static const NetGlyph k_netFont[] = {
     { '!', { 0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04 } },
+    { '\'', { 0x04, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00 } }, /* 15/12: "HOST'S ROOM" */
     { '-', { 0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00 } },
     { '.', { 0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C } },
     { '/', { 0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10 } },
@@ -1958,16 +2622,75 @@ static int net_text(float *o, int room, const char *t, float x, float y, float p
     return n;
 }
 
+/* 15/12 RIVALS: imagen del juego (retrato) en la ventana de abajo. */
+static C3D_Tex s_picTex;
+static bool s_picReady;
+static const unsigned char *s_picSrc;
+
+static void draw_netui_picture(const P3dsNetUi *u) {
+    C3D_TexEnv *env;
+    float *o, x0, x1, y0, y1, u1, v1;
+    int i;
+    if (u->pic == NULL || u->picW <= 0 || u->picH <= 0 || u->picW > 64 || u->picH > 64) return;
+    if (s_vboUsed + 6 > VBO_MAX_VERTS) return;
+    if (!s_picReady) {
+        if (!C3D_TexInit(&s_picTex, 64, 64, GPU_RGBA8)) return;
+        C3D_TexSetFilter(&s_picTex, GPU_NEAREST, GPU_NEAREST);
+        C3D_TexSetWrap(&s_picTex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
+        s_picReady = true;
+        s_picSrc = NULL;
+    }
+    if (s_picSrc != u->pic) {
+        /* Sin reescalar: la imagen va arriba a la izquierda de la textura. */
+        static uint8_t buf[64 * 64 * 4];
+        int y;
+        memset(buf, 0, sizeof(buf));
+        for (y = 0; y < u->picH; y++)
+            memcpy(buf + (size_t)y * 64 * 4, u->pic + (size_t)y * u->picW * 4, (size_t)u->picW * 4);
+        write_rgba_to_tex((u8 *)s_picTex.data, buf, 64, 64, 64, 64);
+        GSPGPU_FlushDataCache(s_picTex.data, s_picTex.size);
+        s_picSrc = u->pic;
+    }
+    env = C3D_GetTexEnv(0);
+    C3D_TexEnvInit(env);
+    C3D_TexEnvSrc(env, C3D_Both, GPU_TEXTURE0, GPU_TEXTURE0, GPU_TEXTURE0);
+    C3D_TexEnvFunc(env, C3D_Both, GPU_REPLACE);
+    for (i = 1; i < 6; i++) C3D_TexEnvInit(C3D_GetTexEnv(i));
+    C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA,
+                   GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
+    C3D_TexBind(0, &s_picTex);
+    x0 = u->picX / 160.0f - 1.0f; x1 = (u->picX + u->picDW) / 160.0f - 1.0f;
+    y0 = 1.0f - u->picY / 120.0f; y1 = 1.0f - (u->picY + u->picDH) / 120.0f;
+    u1 = u->picW / 64.0f; v1 = u->picH / 64.0f;
+    o = s_vbo + (size_t)s_vboUsed * VTX_FLOATS;
+    put_vtx(o + 0 * VTX_FLOATS, x0, y0, 0.0f, 0.0f);
+    put_vtx(o + 1 * VTX_FLOATS, x0, y1, 0.0f, v1);
+    put_vtx(o + 2 * VTX_FLOATS, x1, y1, u1, v1);
+    put_vtx(o + 3 * VTX_FLOATS, x0, y0, 0.0f, 0.0f);
+    put_vtx(o + 4 * VTX_FLOATS, x1, y1, u1, v1);
+    put_vtx(o + 5 * VTX_FLOATS, x1, y0, u1, 0.0f);
+    C3D_DrawArrays(GPU_TRIANGLES, s_vboUsed, 6);
+    s_vboUsed += 6;
+    C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
+    if (s_boundTex[0] && s_boundTex[0] < s_texNext && s_tex[s_boundTex[0]].loaded)
+        C3D_TexBind(0, &s_tex[s_boundTex[0]].tex);
+}
+
 static void draw_netui_overlay(void) {
     const P3dsNetUi *u = &g_p3dsNetUi;
     C3D_TexEnv *env;
     float *o;
     int n = 0, i, room;
     if (!u->visible || s_targetBot == NULL || !s_bgReady) return;
+    const bool gameDrawn = s_netuiGame && u->modal; /* 19/12: el juego dibujó la ventana */
+    if (gameDrawn && u->pic == NULL) return;
     room = VBO_MAX_VERTS - s_vboUsed;
     if (room < 600) return;
-    if (room > 12000) room = 12000;
+    /* 15/12 RIVALS: las tarjetas tienen mucho texto; con 12000 vértices
+     * se cortaban los últimos botones (VOLVER no aparecía). */
+    if (room > 30000) room = 30000;
 
+    vs_cpu_mode();
     c3d_fog_off();
     C3D_FrameDrawOn(s_targetBot);
     C3D_SetViewport(0, 0, 240, 320);
@@ -1989,43 +2712,106 @@ static void draw_netui_overlay(void) {
     for (i = 1; i < 6; i++) C3D_TexEnvInit(C3D_GetTexEnv(i));
 
     o = s_vbo + (size_t)s_vboUsed * VTX_FLOATS;
+    if (gameDrawn) goto picture;   /* 19/12: solo falta el retrato */
     if (u->modal) {
         /* Ventana: fondo azul oscuro a pantalla completa. */
         fps_quad(o, 0.0f, 0.0f, 320.0f, 240.0f, 0.05f, 0.08f, 0.25f);
         n += 6;
     }
-    /* Líneas de texto (amarillo, como el texto del juego), centradas. */
-    for (i = 0; i < u->nline && n < room; i++) {
+    /* 15/12: estilo del menú de modos del juego (GAME SELECT): la 1.a línea
+     * es el título en blanco con sombra negra; las demás en amarillo claro. */
+    for (i = 0; i < u->nline && n + 400 < room; i++) {
         float px = 2.0f;
+        float y = 14.0f + i * 22.0f + (i > 0 ? u->lineGap : 0);   /* 19/12: lineGap */
         int w = net_text_width(u->line[i], px);
         if (w > 310) { px = 1.0f; w = net_text_width(u->line[i], px); }
+        if (u->compact && i > 0) {
+            /* RIVALS: tarjeta con líneas a la izquierda y más juntas. */
+            float cx = 12.0f;
+            px = u->lineH > 0 ? 2.0f : 1.5f;                       /* 20/12 */
+            y = (u->lineTop > 0 ? (float)u->lineTop : 34.0f) + (i - 1) * (u->lineStep > 0 ? (float)u->lineStep : 13.0f);
+            /* sin sombra: la mitad de vértices */
+            n += net_text(o + n * VTX_FLOATS, room - n, u->line[i], cx, y,
+                          px, 1.0f, 0.88f, 0.38f);
+            continue;
+        }
         n += net_text(o + n * VTX_FLOATS, room - n, u->line[i],
-                      (320 - w) * 0.5f, 14.0f + i * 22.0f, px, 1.0f, 0.88f, 0.38f);
+                      (320 - w) * 0.5f + 1.0f, y + 2.0f, px, 0.0f, 0.0f, 0.0f);
+        if (i == 0) {
+            n += net_text(o + n * VTX_FLOATS, room - n, u->line[i],
+                          (320 - w) * 0.5f, y, px, 1.0f, 1.0f, 1.0f);
+        } else {
+            n += net_text(o + n * VTX_FLOATS, room - n, u->line[i],
+                          (320 - w) * 0.5f, y, px, 1.0f, 0.88f, 0.38f);
+        }
     }
-    /* Botones: borde claro, relleno azul, texto blanco centrado. */
-    for (i = 0; i < u->nbtn && n + 12 < room; i++) {
+    /* Botones como las tablas de madera del juego: borde marrón oscuro,
+     * madera clara arriba y más oscura abajo, texto blanco con sombra. */
+    for (i = 0; i < u->nbtn && n + 400 < room; i++) {
         const P3dsUiButton *b = &u->btn[i];
         float px = 2.0f;
+        float tx, ty;
         int w = net_text_width(b->text, px);
-        if (w > b->w - 8) { px = 1.0f; w = net_text_width(b->text, px); }
-        fps_quad(o + n * VTX_FLOATS, b->x, b->y, b->w, b->h, 0.85f, 0.85f, 0.95f);
+        if (w > b->w - 12) { px = 1.0f; w = net_text_width(b->text, px); }
+        if (i == u->sel) {   /* 19/12: el elegido con el mando, borde dorado */
+            fps_quad(o + n * VTX_FLOATS, b->x, b->y, b->w, b->h, 1.0f, 0.85f, 0.2f);
+        } else {
+            fps_quad(o + n * VTX_FLOATS, b->x, b->y, b->w, b->h, 0.22f, 0.11f, 0.03f);
+        }
         n += 6;
-        fps_quad(o + n * VTX_FLOATS, b->x + 2, b->y + 2, b->w - 4, b->h - 4,
-                 0.15f, 0.3f, 0.75f);
+        fps_quad(o + n * VTX_FLOATS, b->x + 3, b->y + 3, b->w - 6, b->h - 6,
+                 0.55f, 0.33f, 0.14f);
         n += 6;
-        n += net_text(o + n * VTX_FLOATS, room - n, b->text,
-                      b->x + (b->w - w) * 0.5f, b->y + (b->h - 7 * px) * 0.5f,
+        fps_quad(o + n * VTX_FLOATS, b->x + 3, b->y + 3, b->w - 6, (b->h - 6) * 0.5f,
+                 0.68f, 0.44f, 0.21f);
+        n += 6;
+        /* vetas de la madera */
+        fps_quad(o + n * VTX_FLOATS, b->x + 8, b->y + b->h * 0.30f, b->w - 16, 1.0f,
+                 0.50f, 0.30f, 0.12f);
+        n += 6;
+        fps_quad(o + n * VTX_FLOATS, b->x + 8, b->y + b->h * 0.72f, b->w - 16, 1.0f,
+                 0.44f, 0.25f, 0.10f);
+        n += 6;
+        tx = b->x + (b->w - w) * 0.5f;
+        ty = b->y + (b->h - 7 * px) * 0.5f;
+        n += net_text(o + n * VTX_FLOATS, room - n, b->text, tx + 1.0f, ty + 2.0f,
+                      px, 0.0f, 0.0f, 0.0f);
+        n += net_text(o + n * VTX_FLOATS, room - n, b->text, tx, ty,
                       px, 1.0f, 1.0f, 1.0f);
     }
     if (n > 0) {
         C3D_DrawArrays(GPU_TRIANGLES, s_vboUsed, n);
         s_vboUsed += n;
     }
+picture:
+    draw_netui_picture(u);
     s_tevCacheValid = false;
+    c3d_shadow_reset();
 }
 
 static void c3d_end_frame(void) {
     if (!s_inFrame) return;
+#if P3DS_LOGS
+    {   /* 16/12: búfer de vértices lleno -> sdmc:/3ds/dkr/vbo.txt, como mucho
+         * una línea por segundo y solo si pasa. 20/12: solo en builds LOGS=1. */
+        static uint64_t lastTk;
+        const uint64_t nowTk = svcGetSystemTick();
+        if (s_vboUsed > s_vboPeak[0]) s_vboPeak[0] = s_vboUsed;
+        if (s_vbo2Used > s_vboPeak[1]) s_vboPeak[1] = s_vbo2Used;
+        if ((s_vboFullLog[0] || s_vboFullLog[1]) && nowTk - lastTk > SYSCLOCK_ARM11) {
+            FILE *vf = fopen("sdmc:/3ds/dkr/vbo.txt", "a");   /* solo si se llena */
+            if (vf) {
+                fprintf(vf, "vbo LLENO: saltados normal=%lu compacto=%lu (max usado %d/%d y %d/%d)\n",
+                        (unsigned long)s_vboFullLog[0], (unsigned long)s_vboFullLog[1],
+                        s_vboPeak[0], VBO_MAX_VERTS, s_vboPeak[1], VBO2_MAX_VERTS);
+                fclose(vf);
+            }
+            s_vboFullLog[0] = s_vboFullLog[1] = 0;
+            s_vboPeak[0] = s_vboPeak[1] = 0;
+            lastTk = nowTk;
+        }
+    }
+#endif
     if (s_curSec != SEC_NONE) section_fit(s_curSec);
     s_curSec = SEC_NONE;
     s_screen = 0;
@@ -2034,11 +2820,17 @@ static void c3d_end_frame(void) {
     if (s_vboUsed > 0) {
         GSPGPU_FlushDataCache(s_vbo, sizeof(float) * VTX_FLOATS * (size_t)s_vboUsed);
     }
+    if (s_vbo2Used > 0) {
+        GSPGPU_FlushDataCache(s_vbo2, 16u * (size_t)s_vbo2Used);
+    }
     {
+        static int s_dbgEnd;
         uint64_t t0 = svcGetSystemTick();
+        if (s_dbgEnd < 3) printf("[C3D] imagen %d: %d+%d vertices, enviando\n", s_dbgEnd + 1, s_vboUsed, s_vbo2Used);
         g_c3dTicksRender += t0 - s_tFrameStart;
         C3D_FrameEnd(0);
         g_c3dTicksEnd += svcGetSystemTick() - t0;
+        if (s_dbgEnd < 3) { s_dbgEnd++; printf("[C3D] imagen %d: enviada\n", s_dbgEnd); }
     }
     s_inFrame = false;
 }
@@ -2068,6 +2860,7 @@ static void c3d_shutdown(void) {
         if (s_targetBot) { C3D_RenderTargetDelete(s_targetBot); s_targetBot = NULL; }
         if (s_bgReady) { C3D_TexDelete(&s_bgTex); s_bgReady = false; }
         g_dkr3dsScreenHook = NULL;
+        g_dkr3dsZoomHook = NULL;
         C3D_Fini();
         s_ready = false;
     }

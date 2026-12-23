@@ -1,0 +1,63 @@
+; Shader de vértices "vértices por GPU" (14/12/2026, Old 3DS). Segundo programa
+; del mismo .shbin (el primero, dkr.v.pica, es el de siempre y no se toca).
+;
+; El vértice llega SIN transformar, tal cual lo guarda el juego:
+;   v0 = x, y, z, 1 (int16)   v1 = color (4 bytes)   v2 = u, v S10.5 (int16)
+; La GPU hace lo que antes hacía la CPU:
+;   - multiplicar por la matriz del lote (mvp; la CPU le añade el espejo de
+;     Adventure Two y la ampliación del viewport),
+;   - aplastar lo que pasa del plano lejano: z = min(z, w * misc.y + misc.z)
+;     (apagado: misc.y = 0, misc.z = 1e6),
+;   - color de 0..255 a 0..1 (misc.x = 1/255),
+;   - u/v por textura: uv * uvA.xy + uvA.zw (tex 0) y uvB (tex 1).
+; El recorte del plano cercano lo hace el hardware. Después, la matriz "post"
+; de siempre (giro de 90 grados y Z de la PICA).
+
+; "post" primero, igual que en dkr.v.pica (picasso comparte los uniforms
+; con el mismo nombre entre los dos programas).
+.fvec post[4]
+.fvec mvp[8]          ; A = mvp[0..3], B = mvp[4..7] (14/12: cuerpo + cabeza)
+.fvec uvA
+.fvec uvB
+.fvec misc
+
+.out outpos position
+.out outclr color
+.out outtc0 texcoord0
+.out outtc1 texcoord1
+
+.constf one(1.0, 1.0, 1.0, 1.0)
+
+.alias inpos v0
+.alias inclr v1
+.alias inuv v2
+
+.entry gpumain
+.proc gpumain
+	; v0.w = 0 (matriz A) o 4 (matriz B); la posición usa w = 1
+	mova a0.x, inpos.w
+	mov r5, inpos
+	mov r5.w, one.x
+	dp4 r0.x, mvp[a0.x], r5
+	dp4 r0.y, mvp[a0.x+1], r5
+	dp4 r0.z, mvp[a0.x+2], r5
+	dp4 r0.w, mvp[a0.x+3], r5
+
+	mul r1.x, misc.y, r0.w
+	add r1.x, misc.z, r1.x
+	min r0.z, r0.z, r1.x
+
+	dp4 outpos.x, post[0], r0
+	dp4 outpos.y, post[1], r0
+	dp4 outpos.z, post[2], r0
+	dp4 outpos.w, post[3], r0
+
+	mul outclr, misc.xxxx, inclr
+
+	mul r2, uvA.xyxy, inuv.xyxy
+	add outtc0, uvA.zwzw, r2
+	mul r3, uvB.xyxy, inuv.xyxy
+	add outtc1, uvB.zwzw, r3
+
+	end
+.end

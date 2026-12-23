@@ -595,6 +595,15 @@ static void charselect_resolve_remote(const MdkrPartyLinkSnapshot *snap,
         out->name[MDKR_PARTY_LINK_NAME_BYTES] = '\0';
         break;
     }
+    /* 16/12: con 3-4 jugadores, el rival "listo" solo si TODOS los demás
+     * jugadores lo están (antes se miraba solo al primero: la anfitriona
+     * empezaba sin esperar al tercero, que seguía eligiendo personaje). */
+    for (i = 0u; i < MDKR_PARTY_LINK_SEATS; i++) {
+        const MdkrPartyLinkSeat *other = &snap->seats[i];
+        if (other->occupied && (s32) i != localSeat && !other->ready) {
+            out->ready = 0u;
+        }
+    }
 }
 
 static void charselect_render(const CsRemoteView *rv, s32 localSeat) {

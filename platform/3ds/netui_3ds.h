@@ -7,8 +7,8 @@
 #ifndef P3DS_NETUI_H
 #define P3DS_NETUI_H
 
-#define P3DS_NETUI_MAX_BTN  3
-#define P3DS_NETUI_MAX_LINE 3
+#define P3DS_NETUI_MAX_BTN  14  /* 15/12 online: teclado de cifras (13 botones) */
+#define P3DS_NETUI_MAX_LINE 9   /* 15/12 sala: título + 4 jugadores + aviso; RIVALS: tarjeta */
 
 typedef struct {
     short x, y, w, h;
@@ -22,6 +22,26 @@ typedef struct {
     P3dsUiButton btn[P3DS_NETUI_MAX_BTN];
     int nline;
     char line[P3DS_NETUI_MAX_LINE][36];
+    /* RIVALS: 1 = las líneas van a la izquierda y más juntas (tarjeta). */
+    int compact;
+    /* RIVALS: imagen RGBA del juego (retrato del corredor), NULL = nada.
+     * picW x picH píxeles; se dibuja en (picX, picY) con tamaño picDW x picDH. */
+    const unsigned char *pic;
+    short picW, picH, picX, picY, picDW, picDH;
+    /* 19/12: botón elegido con la cruceta/analógico (-1 = ninguno) y píxeles
+     * extra entre el título y las demás líneas. */
+    int sel;
+    short lineGap;
+    /* 20/12: tarjeta RIVALS con letra más grande: separación entre líneas
+     * y alto de letra en px (0 = lo normal: 13 y 12). */
+    short lineStep, lineH;
+    /* 20/12 RIVALS: y de la 2.a línea de la tarjeta (0 = 34) y 1 = el
+     * título nunca con la letra grande (no tiene números: un nombre con
+     * cifras salía con otra letra). */
+    short lineTop, titleFun;
+    /* 20/12 RIVALS: 1 = título con la letra amarilla grande; lo que esa letra
+     * no tiene (números, signos) va con la mediana teñida de amarillo. */
+    short titleBig;
 } P3dsNetUi;
 
 extern P3dsNetUi g_p3dsNetUi;

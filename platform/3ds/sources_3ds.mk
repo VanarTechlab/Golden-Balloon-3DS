@@ -159,8 +159,10 @@ PLATFORM_SRCS := \
     platform/virtual_pak.c \
     platform/workshop_preview_runtime.c \
     platform/3ds/main_3ds.c \
-    platform/3ds/net_test_3ds.c \
     platform/3ds/net_match_3ds.c \
+    platform/3ds/net_inet_3ds.c \
+    platform/3ds/rivals_3ds.c \
+    platform/3ds/sp_portraits.c \
     platform/3ds/platform_3ds.c \
     platform/3ds/stubs_3ds.c \
     platform/3ds/sdl_shim_3ds.c \

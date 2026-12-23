@@ -966,6 +966,16 @@ void rendermode_reset(Gfx **dList) {
     gSPSetGeometryMode((*dList)++, G_SHADING_SMOOTH | G_SHADE | G_ZBUFFER);
 }
 
+#ifdef __3DS__
+/* Escenario compilado (3DS): que el próximo material_set lo ponga todo
+ * (textura y modos) sin tocar nada más (ni luz direccional ni modos
+ * bloqueados) y sin escribir órdenes en la lista. */
+void rendermode_force_next_3ds(void) {
+    gCurrentTextureHeader = NULL;
+    gForceFlags = TRUE;
+}
+#endif
+
 /**
  * Enables usage of combiners utilising the individual primitive colours.
  */

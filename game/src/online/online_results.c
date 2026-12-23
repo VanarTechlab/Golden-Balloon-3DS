@@ -978,11 +978,30 @@ typedef struct ResInput {
 
 static void results_input_live(ResInput *in) {
     u32 pressed = input_pressed(MDKR_ONLINE_SCREEN_LOCAL_PAD);
+    /* 19/12 (Vanar): el elegidor (RACE AGAIN / pista ...) también con el
+     * analógico, como la selección de personaje: un empujón = un paso
+     * (enganche), con el mismo umbral (40) para que no se mueva solo. */
+    static s8 sStickLatchY;
+    s32 sy = input_clamp_stick_y(MDKR_ONLINE_SCREEN_LOCAL_PAD);
+    s8 wantY = 0;
     memset(in, 0, sizeof(*in));
     in->advanceEdge = (pressed & (A_BUTTON | START_BUTTON)) ? 1u : 0u;
     in->bEdge = (pressed & B_BUTTON) ? 1u : 0u;
     in->upEdge = (pressed & U_JPAD) ? 1u : 0u;
     in->downEdge = (pressed & D_JPAD) ? 1u : 0u;
+    if (sy > 40) {
+        wantY = -1;   /* analógico arriba = opción de arriba */
+    } else if (sy < -40) {
+        wantY = 1;
+    }
+    if (!in->upEdge && !in->downEdge && wantY != 0 && sStickLatchY == 0) {
+        if (wantY < 0) {
+            in->upEdge = 1u;
+        } else {
+            in->downEdge = 1u;
+        }
+    }
+    sStickLatchY = wantY;
 }
 
 /* Scripted headless input (only under the test seam): the HOST presses ADVANCE

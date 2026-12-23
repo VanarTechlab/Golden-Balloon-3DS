@@ -2446,4 +2446,30 @@ void mdkr_online_session_tick(s32 updateRate) {
     }
 }
 
+#ifdef __3DS__
+/* 15/12 (3DS): la partida en red terminó (fin, un jugador se fue, sin
+ * señal). En PC eso cierra el programa y el lanzador vuelve a la sala; en
+ * 3DS se vuelve al menú del juego (thread3_main.c). Aquí solo se apaga la
+ * sesión online; la pista (si hay) la descarga thread3_main.c. */
+void mdkr_online_session_abort_3ds(void) {
+    /* 15/12: cerrar la pantalla online que estuviera abierta (resultados,
+     * selección de personaje/vehículo/pista, ceremonia). Si no, sus texturas,
+     * letras y el cielo de fondo seguían cargados: la 2.a partida sin
+     * reiniciar salía con los personajes quietos y la New se colgaba con el
+     * fondo celeste. Las cinco _exit no hacen nada si su pantalla no está
+     * abierta. */
+    online_session_exit_fade_cancel();
+    mdkr_online_results_exit();
+    mdkr_online_ceremony_exit();
+    mdkr_online_charselect_exit();
+    mdkr_online_vehicleselect_exit();
+    mdkr_online_trackselect_exit();
+    online_session_rewait_overlay_clear();
+    mdkr_online_screen_hd_text_reset();
+    mdkr_rollback_game_runtime_level_end();   /* idempotente */
+    sOnlineSession.active = 0;
+    fprintf(stderr, "[online-session] 3DS: session aborted -> back to menu\n");
+}
+#endif
+
 #endif /* MDKR_ENABLE_ONLINE_BETA */

@@ -18,16 +18,23 @@ Necesitas tu propia copia (ROM de tu cartucho).
 
 ## Qué tiene la versión de 3DS
 
-- Las dos pantallas: el juego arriba; abajo, el mapa del circuito y el objeto en
-  carrera, y el mapa y el progreso (globos, trofeos, llaves) en el modo aventura.
+- Las dos pantallas: el juego arriba; abajo, en carrera, el mapa, el objeto y las
+  posiciones de los corredores con su retrato; en el modo aventura, el mapa y el
+  progreso (globos, trofeos, llaves).
 - Juego completo: aventura, carreras y contrarreloj con kart, aerodeslizador y avión.
 - New 3DS: 804 MHz, sonido en el núcleo 2 y más distancia de dibujado (30 fps).
-- Old 3DS / 2DS: optimizada en v0.9.5 (unos 20 fps estables en carrera), con
-  algunos recortes (ver la tabla de abajo).
+- Old 3DS / 2DS: unos 20-25 fps en carrera, con algunos recortes (ver la tabla de abajo).
+- **Multijugador LOCAL** (inalámbrico, hasta 4 consolas) y **ONLINE** por internet
+  con código (hasta 4 jugadores). El online es una **conexión directa entre las
+  consolas, sin servidor de juego**, y tiene **crossplay con el emulador Azahar**.
+- **RIVALS**: al jugar en red las consolas se intercambian la tarjeta de jugador y
+  hasta 4 fantasmas de Time Trial, para correr contra ellos después.
+- Krunch rebalanceado para ser más jugable.
 - Renderer propio con citro3d (`platform/fast3d/gfx_citro3d.c`).
 - Instalable como `.cia` (icono, banner y melodía propios) o `.3dsx`.
-- Multijugador inalámbrico entre 2 consolas (también New 3DS ↔ Old 3DS), en fase
-  **beta**: botón táctil "MULTIJUGADOR INALAMBRICO" en el menú de Aventura / Tracks.
+- El botón de multijugador está en el menú de Aventura / Tracks: "MULTIPLAYER"
+  (LOCAL / ONLINE / RIVALS). Las instrucciones del online paso a paso están en el
+  `LEEME.txt` / `README.txt` del paquete.
 
 ## Diferencias entre New 3DS y Old 3DS
 
@@ -36,18 +43,35 @@ El juego detecta la consola y se ajusta solo (los ajustes de Old valen para
 
 | | New 3DS / New 2DS XL | Old 3DS / 3DS XL / 2DS |
 |---|---|---|
-| Velocidad | 30 fps | 20 fps estables (unos 15 con todos los karts juntos) |
+| Velocidad | 30 fps | unos 20-25 fps (baja con muchos karts juntos) |
 | Corredores (1 jugador) | 8 | 8 |
-| Corredores (multijugador) | 6 | 4 |
+| Corredores (en red) | 6 | 4 (si hay una Old en la partida) |
 | Distancia de dibujado | objetos al 75 % | objetos al 40 %, escenario más corto |
 | Adornos de las pistas (1 jugador) | Todos | Sin los que el juego quita en multijugador (árboles, dinosaurios, peces…) |
 | Karts de la IA | Detalle normal | Modelos más simples antes |
 | Selección de personaje | Con Taj, Wizpig y Terry | Sin Taj, Wizpig ni Terry |
+| Posiciones en la pantalla de abajo | Todas | 4 filas (con la tuya) |
 | Eco en el sonido | Sí | No |
 
 - En Old 3DS, en algunas pistas se nota a lo lejos que el escenario aún no está dibujado.
-- Multijugador entre una New 3DS y una Old 3DS: las dos usan 4 corredores para ir
-  sincronizadas, y la salida de la carrera puede ir algo más lenta.
+- Multijugador con una Old 3DS en la partida: todas usan 4 corredores para ir
+  sincronizadas.
+
+## Novedades de v1.0
+
+- **Multijugador ONLINE** por internet con código, hasta 4 jugadores (en estrella:
+  el anfitrión reenvía los datos). Conexión directa entre consolas, sin servidor de
+  juego; solo se consulta una vez un servidor STUN público para armar el código.
+- **Crossplay** entre consolas reales (New 3DS, Old 3DS, 2DS) y el emulador Azahar.
+- **Multijugador LOCAL** hasta 4 consolas (antes 2).
+- **RIVALS**: tarjetas de jugador y fantasmas de tus amigos para correr contra ellos
+  en Time Trial, con aviso al ganarles.
+- Pantalla de abajo en carrera: posiciones con retratos, mapa y objeto (en red,
+  mapa y objeto).
+- **Krunch rebalanceado**: manejo y aceleración parecidos a los de Banjo, con su
+  velocidad máxima intacta.
+- Muchos arreglos de rendimiento, sonido y menús, sobre todo en Old 3DS / 2DS y en
+  las pantallas online.
 
 ## Novedades de v0.9.5
 

@@ -1280,6 +1280,15 @@ struct LoadedVertex {
     float u, v;         /* S10.5 texel coords for this corner (set per-triangle) */
     struct RGBA color;  /* shade colour */
     uint8_t fog;        /* per-vertex fog factor [0,255] */
+#if defined(__3DS__)
+    /* Vértices por GPU (14/12/2026): posición del juego sin transformar. */
+    int16_t gx, gy, gz;
+    uint8_t gok;        /* 1 = se puede dibujar por la GPU (sin billboard ni sustituciones) */
+    uint8_t glazy;      /* 1 = x/y/z/w aún sin calcular (se hace al necesitarlo) */
+    uint8_t gm;         /* entrada del anillo de matrices */
+    uint32_t gser;      /* número de serie de esa matriz */
+    uint16_t gord;      /* 14/12 (opción 1): nº de carga G_VTX dentro del kart que se guarda */
+#endif
 };
 
 struct DkrDeformationCursor {
@@ -2612,6 +2621,25 @@ struct DkrTexCacheEntry {
     char pack_digest[33];
 };
 static struct DkrTexCacheEntry tex_cache[DKR_TEXCACHE_SIZE];
+/* 19/12 (menú TRACKS, Old 3DS): índice compacto del tramo de origen de cada
+ * entrada [lo, hi). gfx_dkr_texcache_invalidate_range se llama en CADA
+ * liberación de memoria y recorría las 1024 entradas grandes (~130 KB) de
+ * tex_cache: MEDIDO ~0,2 ms por liberación, ~100 ms por cambio de pista.
+ * Ahora recorre solo estos 8 KB seguidos. Entrada vacía = {0,0} (nunca se
+ * solapa). Se mantiene en los únicos puntos que escriben tex_cache: el alta,
+ * dkr_texcache_delete_slot y gfx_reset_renderer_caches. */
+static uintptr_t tex_span_lo[DKR_TEXCACHE_SIZE];
+static uintptr_t tex_span_hi[DKR_TEXCACHE_SIZE];
+static void dkr_texcache_span_set(int slot) {
+    const uintptr_t elo = (uintptr_t)tex_cache[slot].key.addr;
+    const uint32_t n = tex_cache[slot].key.source_size_bytes;
+    if (!tex_cache[slot].valid || elo == 0) {
+        tex_span_lo[slot] = tex_span_hi[slot] = 0;
+        return;
+    }
+    tex_span_lo[slot] = elo;
+    tex_span_hi[slot] = elo + (n ? n : 1);
+}
 /* Índice rápido de la caché (ver dkr_bind_tile_raw): slot + 1, 0 = vacío. */
 #define DKR_TEXCACHE_ACCEL_SIZE 4096u
 static int16_t dkr_texcache_accel[DKR_TEXCACHE_ACCEL_SIZE];
@@ -2635,6 +2663,7 @@ static void dkr_texcache_delete_slot(int slot) {
     if (slot < 0 || slot >= DKR_TEXCACHE_SIZE) {
         return;
     }
+    tex_span_lo[slot] = tex_span_hi[slot] = 0;
     texture_id = tex_cache[slot].texture_id;
     if (texture_id == 0) {
         memset(&tex_cache[slot], 0, sizeof(tex_cache[slot]));
@@ -2691,6 +2720,17 @@ void gfx_dkr_texcache_invalidate_range(const void *base, uint32_t size) {
     const uint8_t *lo = (const uint8_t *)base;
     const uint8_t *hi = lo + size;
     if (!lo || size == 0) return;
+#ifdef __3DS__
+    {   /* 19/12: recorrido sobre el índice compacto (mismo resultado). */
+        const uintptr_t ulo = (uintptr_t)lo, uhi = (uintptr_t)hi;
+        for (int i = 0; i < DKR_TEXCACHE_SIZE; i++) {
+            if (tex_span_lo[i] < uhi && ulo < tex_span_hi[i]) {
+                dkr_texcache_delete_slot(i);
+            }
+        }
+        return;
+    }
+#endif
     for (int i = 0; i < DKR_TEXCACHE_SIZE; i++) {
         if (!tex_cache[i].valid) continue;
         /* Overlap test against the span the entry was uploaded from, so an entry
@@ -3721,6 +3761,7 @@ static bool dkr_bind_tile_raw(int unit, uint8_t td, bool cutout, uint32_t *w, ui
         if (pack_pending) {
             memcpy(tex_cache[slot].pack_digest, digest, sizeof digest);
         }
+        dkr_texcache_span_set(slot);
         hit = slot;
     } else {
 #if defined(__3DS__)
@@ -3862,6 +3903,187 @@ int g_d3FastTri = 1;  /* camino rápido de triángulos (Y + tocar en modo técni
 int g_d3TinyCull = 0;
 uint32_t g_d3TinyCulled;
 int g_d3FarClamp = 1; /* aplastar lo más allá del plano lejano (X + tocar) */
+/*
+ * VÉRTICES POR GPU (14/12/2026, para la Old 3DS). R + A + tocar en modo técnico:
+ *   0 = no (como antes: la CPU transforma, recorta y descarta caras)
+ *   1 = sí: la CPU solo copia el vértice del juego (16 bytes) y la GPU hace
+ *       la transformación, el recorte del plano cercano y las caras ocultas
+ *   2 = sí, con las caras ocultas al revés (prueba, por si el 1 se ve "por
+ *       dentro")
+ * Lo que no se puede (billboards, vértices interpolados, u/v que se
+ * desplazan entre imágenes, un triángulo con vértices de dos matrices) sigue
+ * por la CPU. Medidor: línea "gpuv".
+ */
+int g_d3GpuVtx = 0;
+extern int g_c3dGpuVtxOk;
+/*
+ * ESCENARIO COMPILADO (14/12/2026). R + B + tocar en modo técnico (0/1).
+ * tracks.c marca cada trozo opaco de la pista (0x3D5E0000|trozo ... 0x3D5F0000)
+ * y le pone un rendermode_reset delante (así el trozo no depende del
+ * anterior). Aquí: huella del trozo (órdenes + vértices + estado heredado);
+ * si coincide con la grabada, se repiten sus dibujos y se salta el trozo;
+ * si no, se dibuja normal grabándolo (forzando vértices por GPU). Medidor:
+ * línea "compil".
+ */
+int g_d3SegCompile = 0;
+/* Medidor "objs" (14/12, A2): por objeto marcado en objects.c, ¿su lista es
+ * igual a la de la imagen anterior sin contar matrices ni vértices? (eso
+ * cambia siempre; lo demás = texturas/materiales/colores). [0] karts,
+ * [1] otros objetos. */
+int g_d3ObjMark = 1;
+/*
+ * KARTS COMPILADOS (A2.2, 14/12/2026). R + Y + tocar en modo técnico.
+ * Igual que el escenario compilado, pero los vértices (animados) y las
+ * matrices cambian en cada imagen: se graba solo el ESTADO de cada dibujo del
+ * kart (uno por lote) y qué gSPPolygon va a cada uno. Al repetir se recorre
+ * la lista del kart haciendo solo: matrices, vértices (por GPU), moveword y
+ * triángulos (al dibujo grabado); las sublistas (sprites: fuego, polvo) se
+ * dibujan por el camino normal con las órdenes de estado que las preceden.
+ * Huella: la del medidor "objs" sin moveword ni direcciones de sublistas.
+ */
+int g_d3ObjCompile = 0;
+int g_d3ObjCompile2 = 1;   /* 14/12: también los objetos que no son karts (si g_d3ObjCompile) */
+int g_d3ObjMenu = 0;       /* 15/12: objetos compilados también en la selección de personaje (objects.c) */
+uint32_t g_d3KRep, g_d3KRec, g_d3KFail, g_d3KCool, g_d3KLost;
+/* 15/12 medidor ">> otros": lo mismo, solo objetos que no son karts, y
+ * ms / cuántos / repetidos por tipo de objeto (behaviorId & 255). */
+uint32_t g_d3ORep, g_d3ORec, g_d3OFail, g_d3OCool;
+uint64_t g_d3OBhvTk[256];
+uint32_t g_d3OBhvN[256], g_d3OBhvRep[256];
+static int s_d3ObjKindNow, s_d3ObjBhvNow, s_d3ObjRepNow;
+/* 15/12 ">> omal": por qué no se repiten los otros objetos.
+ * g_d3OWhy: fallos al grabar (0 mixto, 1 parte, 2 shade, 3 cuenta, 4 mapa,
+ * 5 c3d, 6 otro); g_d3OCam: la huella cambió por 0 órdenes/vértices,
+ * 1 estado heredado del objeto anterior, 2 resto (niebla/espejo/ajustes);
+ * g_d3OCoolIn: entradas en descanso 0 por fallos, 1 por no repetirse. */
+uint32_t g_d3OWhy[7], g_d3OCam[3], g_d3OCoolIn[2];
+int g_d3OCntRec = -1, g_d3OCntLot = -1, g_d3OCntBhv = -1;   /* último fallo "cuenta" de otros */
+uint32_t g_d3OBhvCool[256];
+uint8_t g_d3OBhvWhy[256], g_d3OBhvCam[256];
+static uint32_t s_d3ObjWhy0[6];
+/* 15/12 Taj (SHADE fijo del 1.er vértice, "shade"): los otros objetos se
+ * graban igual si g_d3ShadeOk, y al repetir se exige que los colores de
+ * todos sus vértices sean los de la grabación. R + Derecha + tocar. */
+int g_d3ShadeOk = 1;
+uint32_t g_d3OShadeRec, g_d3OColMiss;
+static int s_d3ObjRecNeedCol;
+static uint64_t s_d3ObjRecColKey;
+int g_d3SegCompileTr = 0;   /* 15/12: también trozos TRANSPARENTES de la pista (tracks.c) */
+/* Motivos de fallo al grabar un kart (acumulados): 0 gSPPolygon mitad GPU
+ * mitad CPU, 1 gSPPolygon partido en dos lotes, 2 SHADE fijo, 3 número de
+ * lotes distinto de los dibujos grabados, 4 mapa lleno, 5 citro3d no grabó. */
+uint32_t g_d3KWhy[6];
+/* Último fallo por "cuenta": dibujos grabados / lotes contados / pista compilada. */
+int g_d3KCntRec = -1, g_d3KCntLot = -1, g_d3KCntSeg = -1;
+static int s_d3ObjTrinCpu;
+typedef struct {
+    uint32_t id;
+    uint64_t key;
+    uint32_t epoch;
+    int start, count;
+    int mapOff, mapLen;
+    uint8_t valid, fails, norep;
+    uint16_t cool;
+    uint64_t lastHc, lastHs, lastH;   /* 15/12 diagnóstico ">> omal cam" (otros) */
+    uint64_t colKey;   /* 15/12 Taj: huella de los colores de sus vértices (needCol) */
+    uint8_t needCol;   /* 15/12: se grabó con SHADE fijo: solo vale si los colores no cambian */
+} D3KEnt;
+#define D3_KENT 1024   /* 14/12: + otros objetos (antes 256, solo karts) */
+static D3KEnt s_d3KEnt[D3_KENT];
+#define D3_KMAP 32768
+static uint16_t s_d3KMap[D3_KMAP];
+static int s_d3KMapUsed;
+static uint32_t s_d3KMapEpoch;
+static int s_d3ObjRecOn, s_d3ObjRepOn, s_d3ObjRecFail, s_d3ObjInHole, s_d3ObjDepth;
+static int s_d3ObjTrinIdx, s_d3ObjLotSeq, s_d3ObjTrinLot;
+static uint16_t s_d3ObjTmpMap[1024];
+static D3KEnt *s_d3ObjRecEnt;
+static uint64_t s_d3ObjRecKey;
+extern int gfx_c3dc_rec_begin_state(void);
+extern void gfx_c3dc_dyn_begin(void);
+extern void gfx_c3dc_dyn_end(void);
+extern int gfx_c3dc_rec_info(int idx, int *varyRgb, int *varyAlpha, int *rgbIsAlpha);
+extern void gfx_c3dc_dyn_draw(int idx, const int16_t *verts, size_t nverts, const float mvp[8][4]);
+extern int g_d3RecRgbIsAlpha;
+
+uint32_t g_d3ObjN[2], g_d3ObjSame[2], g_d3ObjLots[2], g_d3ObjCmds[2];
+uint64_t g_d3ObjTk[2];
+static int s_d3Obj;            /* 0 fuera, 1 kart, 2 otro */
+static uint64_t s_d3ObjT0;
+static struct { uint32_t id; uint64_t key; } s_d3ObjKeys[1024];
+/* Diagnóstico (14/12): para los karts, qué órdenes cambian de una imagen a
+ * la siguiente (sin contar las direcciones de matrices y vértices).
+ * g_d3ObjDiffOp[op] = órdenes distintas con ese código; g_d3ObjDiffLen =
+ * karts cuya lista cambió de largo (no se pueden comparar orden a orden). */
+#define D3_KDIAG 16
+#define D3_KDIAG_CMDS 1024
+static struct { uint32_t id; uint32_t n; uint32_t w[D3_KDIAG_CMDS][2]; } *s_d3KDiag;
+static int s_d3KDiagNext;
+uint32_t g_d3ObjDiffOp[256], g_d3ObjDiffLen;
+uint32_t g_d3SegRep, g_d3SegRec, g_d3SegFail, g_d3SegCool;
+/* 14/12 diagnóstico "scam": qué cambió en la huella de un trozo de pista que
+ * no se pudo repetir. 0 órdenes/vértices, 1..8 = st[0..7] (prim, env, niebla,
+ * caras, mul/off niebla, vista, ajustes, escala textura). */
+uint32_t g_d3SegWhy[9];
+/* 14/12 "sdec": decisiones del escenario compilado por imagen. 0 repite,
+ * 1 sin grabar, 2 huella distinta, 3 época, 4 texturas, 5 en descanso,
+ * 6 entra en descanso, 7 empieza a grabar, 8 no pudo empezar, 9 grabado bien,
+ * 10 citro3d no grabó, 11 triángulo por CPU, 12 vacío, 13 empezó otro sin cerrar. */
+uint32_t g_d3SegDec[14];
+static uint64_t *s_d3SegLastHc;
+static uint32_t (*s_d3SegLastSt)[8];
+#define D3_SEG_MAX 1024
+typedef struct {
+    uint64_t key;
+    uint32_t epoch;
+    int start, count;
+    uint8_t valid, fails;
+    uint8_t norep;     /* grabaciones seguidas sin ninguna repetición */
+    uint16_t cool;
+} D3Seg;
+static D3Seg *s_d3Seg;
+static int s_d3SegRecOn;       /* grabando un trozo */
+static int s_d3SegRecFail;
+static int s_d3SegRecId;
+static uint64_t s_d3SegRecKey;
+static uint32_t s_d3SegRecMser;
+/* ¿Este vértice/triángulo va por la GPU? (karts grabando/repitiendo: solo
+ * fuera de las sublistas; si no, vértices por GPU o escenario grabando) */
+static inline bool d3_gpu_want(void) {
+    if (s_d3SegRecOn) return true;   /* escenario o sprite de kart grabando (B) */
+    if (s_d3ObjRecOn || s_d3ObjRepOn) return !s_d3ObjInHole;
+    return g_d3GpuVtx || s_d3SegRecOn;
+}
+extern uint32_t gfx_c3dc_epoch(void);
+extern int gfx_c3dc_rec_begin(void);
+extern int gfx_c3dc_rec_end(int *start, int *count);
+extern int gfx_c3dc_ok(int start, int count, uint32_t epoch);
+extern void gfx_c3dc_replay(int start, int count, const float mvp[8][4]);
+/* Medidor "pista" (14/12): coste del escenario dentro del recorrido de la
+ * lista (marcas 0x3D5C00nn de tracks.c). [0] = opaco, [1] = transparente. */
+uint64_t g_d3TrkTk[5];   /* 15/12: + 3 olas, 4 partículas/transparentes, 5 objetos opacos */
+uint64_t g_d3TrkObjTk[5];  /* 15/12: ms de objetos marcados (karts/otros) dentro de cada zona */
+uint32_t g_d3TrkLots[2], g_d3TrkTris[2], g_d3TrkVtx[2];
+static int s_d3Trk;            /* 0 fuera, 1 opaco, 2 transparente, 3..5 ver arriba */
+static uint64_t s_d3TrkT0;
+uint32_t g_d3GpuTris, g_d3GpuCpuTris, g_d3GpuMtx, g_d3GpuLost, g_d3GpuSplit;
+#define D3_MRING 16
+static float s_d3Mring[D3_MRING][4][4];
+static uint32_t s_d3MringSer[D3_MRING];
+static int s_d3Mcur = -1;
+static uint32_t s_d3Mser;
+static uint16_t s_kcVtxOrd = 0xFFFFu;   /* opción 1: nº de la carga G_VTX en curso (0xFFFF = no se guarda) */
+static int s_d3BufMode;        /* 0 = búfer en floats (CPU), 1 = compacto (GPU) */
+static uint32_t s_d3BufMser;   /* matriz del lote compacto */
+static int s_d3BufCull;
+static int s_d3BufFlip, s_d3BufExp;
+static float s_d3BufExpV[4];
+static float s_d3BufUv[8];
+static float s_d3BufMvp[8][4];  /* matriz A (filas 0-3) y B (4-7) */
+static uint32_t s_d3BufMserB;   /* segunda matriz del lote (0 = ninguna) */
+extern void gfx_citro3d_draw_gpu(const int16_t *verts, size_t nverts,
+                                 int varyRgb, int varyAlpha, const float in[8][4],
+                                 const float mvp[8][4], const float uv[8], int cull);
 static D3Lot s_d3Key;   /* descriptor del lote pendiente (sin valores de SHADE) */
 static D3Lot s_d3Draw;  /* lo que se envía (con los SHADE del primer vértice) */
 static bool s_d3ShadeFilled;
@@ -3882,7 +4104,14 @@ static void gfx_flush(void) {
 #if defined(__3DS__)
         gfx_citro3d_set_fog(s_d3Key.fogOn, s_d3Key.fogCol,
                             (int16_t)s_d3Key.fogMul, (int16_t)s_d3Key.fogOff);
-        if (s_d3Key.direct) {
+        if (s_d3BufMode == 1) {
+            g_d3RecRgbIsAlpha = s_d3Key.rgbIsAlpha;
+            gfx_citro3d_draw_gpu((const int16_t *)buf_vbo, buf_vbo_num_tris * 3u,
+                                 s_d3Draw.varyRgb, s_d3Draw.varyAlpha,
+                                 (const float (*)[4])s_d3Draw.in,
+                                 (const float (*)[4])s_d3BufMvp, s_d3BufUv, s_d3BufCull);
+            s_d3ShadeFilled = false;
+        } else if (s_d3Key.direct) {
             gfx_citro3d_draw_direct(buf_vbo, buf_vbo_num_tris * 3u,
                                     s_d3Draw.varyRgb, s_d3Draw.varyAlpha,
                                     (const float (*)[4])s_d3Draw.in);
@@ -4147,6 +4376,7 @@ extern uint64_t svcGetSystemTick(void); /* libctru */
 uint64_t g_dkr3dsTicksVtx, g_dkr3dsTicksPoly, g_dkr3dsTicksBind;
 /* Lo asigna gfx_citro3d.c: 0 = pantalla superior; otro = sección de la inferior. */
 void (*g_dkr3dsScreenHook)(int bottom);
+void (*g_dkr3dsZoomHook)(int cy, int z10); /* 19/12: marca 0x3D5D(cy)(z*10) */
 uint32_t g_dkr3dsVtxCount, g_dkr3dsBinds;
 
 static bool dkr_bind_tile_raw(int unit, uint8_t td, bool cutout, uint32_t *w, uint32_t *h);
@@ -4331,6 +4561,7 @@ static void dkr_sp_vertex(const Vertex *verts, int n, bool append,
     uint64_t t0 = DKR3DS_TICK();
     dkr_sp_vertex_raw(verts, n, append, position_overrides, color_overrides);
     g_dkr3dsTicksVtx += DKR3DS_TICK() - t0;
+    if (s_d3Trk == 1 || s_d3Trk == 2) g_d3TrkVtx[s_d3Trk - 1] += (uint32_t)(n > 0 ? n : 0);
     g_dkr3dsVtxCount += (uint32_t)(n > 0 ? n : 0);
 }
 static void dkr_sp_polygon(const Triangle *tris, int num_tris, bool tex_enabled,
@@ -5015,6 +5246,14 @@ static void dkr_emit_tri(const struct LoadedVertex *v0,
      * otras pistas desaparecía el escenario del fondo. */
     { extern int g_d3FarClamp; software_far_clamp = g_d3FarClamp != 0; }
 #endif
+#if defined(__3DS__)
+    if (s_d3SegRecOn) s_d3SegRecFail = 1;   /* triángulo por la CPU: no se puede grabar */
+    if (s_d3ObjRecOn && !s_d3ObjInHole) s_d3ObjTrinCpu = 1;   /* ese gSPPolygon irá "normal" */
+    if (s_d3BufMode != 0) {
+        if (buf_vbo_num_tris > 0) gfx_flush();
+        s_d3BufMode = 0;
+    }
+#endif
     if (buf_vbo_num_tris + 1 > DKR_MAX_BUFFERED) gfx_flush();
 
     /*
@@ -5450,6 +5689,192 @@ static float dkr_ndc_cross(const struct LoadedVertex *a,
 /* SP: gSPVertexDKR (G_VTX)                                                   */
 /* ------------------------------------------------------------------------- */
 
+#if defined(__3DS__)
+/* Calcula x/y/z/w de un vértice cargado "a la espera" (vértices por GPU)
+ * cuando un triángulo tiene que ir por la CPU. Misma cuenta que la carga. */
+static inline void d3_vtx_clip(struct LoadedVertex *d) {
+    if (!d->glazy) return;
+    d->glazy = 0;
+    if (s_d3MringSer[d->gm] != d->gser) {
+        /* La matriz ya no está en el anillo (no debería pasar): el vértice
+         * queda detrás de la cámara y su triángulo no se dibuja. */
+        d->x = d->y = d->z = 0.0f;
+        d->w = -1.0f;
+        g_d3GpuLost++;
+        return;
+    }
+    const float (*m)[4] = s_d3Mring[d->gm];
+    float x = d->gx, y = d->gy, z = d->gz;
+    d->x = x * m[0][0] + y * m[1][0] + z * m[2][0] + m[3][0];
+    d->y = x * m[0][1] + y * m[1][1] + z * m[2][1] + m[3][1];
+    d->z = x * m[0][2] + y * m[1][2] + z * m[2][2] + m[3][2];
+    d->w = x * m[0][3] + y * m[1][3] + z * m[2][3] + m[3][3];
+}
+
+/* Filas de la matriz para la GPU: componente c = x*m[0][c] + y*m[1][c] +
+ * z*m[2][c] + m[3][c], con el espejo y la ampliación del viewport actuales. */
+static void d3_compose_mvp(const float (*m)[4], float (*R)[4]) {
+    for (int c = 0; c < 4; c++)
+        for (int k = 0; k < 4; k++) R[c][k] = m[k][c];
+    if (rdp.view.viewport_flip_x)
+        for (int k = 0; k < 4; k++) R[0][k] = -R[0][k];
+    if (rdp.view.clip_expanded) {
+        for (int k = 0; k < 4; k++) {
+            R[0][k] = R[0][k] * rdp.view.clip_scale_x + R[3][k] * rdp.view.clip_bias_x;
+            R[1][k] = R[1][k] * rdp.view.clip_scale_y + R[3][k] * rdp.view.clip_bias_y;
+        }
+    }
+}
+
+/* Un triángulo al lote compacto (vértices por GPU). Mismas reglas de color
+ * y u/v que la escritura directa de dkr_emit_tri; la transformación, el
+ * recorte y las caras ocultas los hace la GPU. */
+static bool d3_gpu_tri(const struct LoadedVertex *a, const struct LoadedVertex *b,
+                       const struct LoadedVertex *c, const Triangle *t) {
+    const struct LoadedVertex *vs[3] = { a, b, c };
+    /* Matrices del triángulo (como mucho 2: p. ej. cuerpo y cabeza). */
+    uint32_t tA = a->gser, tB = 0;
+    const struct LoadedVertex *vB = NULL;
+    for (int i = 1; i < 3; i++) {
+        uint32_t g = vs[i]->gser;
+        if (g == tA) continue;
+        if (tB == 0) { tB = g; vB = vs[i]; }
+        else if (g != tB) return false;   /* tres matrices: por la CPU */
+    }
+    const TexCoords *uvs[3] = { &t->uv0, &t->uv1, &t->uv2 };
+    int cull = 0;
+    if (!(t->flags & BACKFACE_DRAW)) {
+        /* El frontend descarta antes del espejo de Adventure Two; la GPU,
+         * después: con espejo se descarta la otra cara. */
+        int inv = rdp.view.viewport_flip_x ? 1 : 0;
+        if (g_d3GpuVtx == 2) inv ^= 1;
+        cull = inv ? 2 : 1;
+    }
+    const int flip = rdp.view.viewport_flip_x ? 1 : 0;
+    const int exp = rdp.view.clip_expanded ? 1 : 0;
+    const float uv[8] = { s_d3Su[0], s_d3Sv[0], s_d3BiasU[0], s_d3BiasV[0],
+                          s_d3Su[1], s_d3Sv[1], s_d3BiasU[1], s_d3BiasV[1] };
+    /* ¿Caben las matrices del triángulo en las del lote? */
+    bool mfit = false;
+    if (s_d3BufMode == 1 && buf_vbo_num_tris > 0) {
+        bool aIn = (tA == s_d3BufMser || tA == s_d3BufMserB);
+        bool bIn = (tB == 0 || tB == s_d3BufMser || tB == s_d3BufMserB);
+        if (aIn && bIn) mfit = true;
+        else if (s_d3BufMserB == 0 &&
+                 ((aIn && !bIn) || (!aIn && (tB == 0 || tB == s_d3BufMser)))) {
+            mfit = true;   /* se añade como matriz B del lote (abajo) */
+        }
+    }
+    bool same = s_d3BufMode == 1 && buf_vbo_num_tris > 0 &&
+                buf_vbo_num_tris + 1 <= DKR_MAX_BUFFERED &&
+                mfit && cull == s_d3BufCull &&
+                flip == s_d3BufFlip && exp == s_d3BufExp &&
+                memcmp(uv, s_d3BufUv, sizeof(uv)) == 0;
+    if (same && exp) {
+        same = rdp.view.clip_scale_x == s_d3BufExpV[0] &&
+               rdp.view.clip_bias_x == s_d3BufExpV[1] &&
+               rdp.view.clip_scale_y == s_d3BufExpV[2] &&
+               rdp.view.clip_bias_y == s_d3BufExpV[3];
+    }
+    if (s_d3SegRecOn) {
+        /* El escenario compilado se repite con UNA matriz: todo igual. */
+        if (s_d3SegRecMser == 0) s_d3SegRecMser = tA;
+        if (tA != s_d3SegRecMser || tB != 0) s_d3SegRecFail = 1;
+    }
+    if (!same) {
+        if (buf_vbo_num_tris > 0) {
+            if (s_d3BufMode == 1) g_d3GpuSplit++;
+            gfx_flush();
+        }
+        s_d3BufMode = 1;
+        s_d3BufMser = tA;
+        s_d3BufMserB = 0;
+        if (s_d3ObjRecOn && !s_d3ObjInHole) s_d3ObjLotSeq++;
+        s_d3BufCull = cull;
+        s_d3BufFlip = flip;
+        s_d3BufExp = exp;
+        s_d3BufExpV[0] = rdp.view.clip_scale_x;
+        s_d3BufExpV[1] = rdp.view.clip_bias_x;
+        s_d3BufExpV[2] = rdp.view.clip_scale_y;
+        s_d3BufExpV[3] = rdp.view.clip_bias_y;
+        memcpy(s_d3BufUv, uv, sizeof(uv));
+        {
+            /* Filas de la matriz: componente c = x*m[0][c] + y*m[1][c] +
+             * z*m[2][c] + m[3][c] (vector fila, como en la carga). */
+            d3_compose_mvp(s_d3Mring[a->gm], s_d3BufMvp);
+            memcpy(s_d3BufMvp[4], s_d3BufMvp[0], sizeof(float) * 16);  /* B = A hasta que haga falta */
+        }
+    }
+    if (s_d3ObjRecOn && !s_d3ObjInHole) {
+        /* Cada gSPPolygon del kart debe ir entero a un solo lote. */
+        /* Primer lote de este gSPPolygon; si se parte (caras de una o dos
+         * caras, tercera matriz, búfer lleno), al repetir se parte igual. */
+        if (s_d3ObjTrinLot < 0) s_d3ObjTrinLot = s_d3ObjLotSeq;
+        if (s_d3Key.extraShade) {   /* SHADE fijo del 1.er vértice */
+            if (s_d3ObjKindNow == 2 && g_d3ShadeOk) s_d3ObjRecNeedCol = 1;   /* 15/12: vale si los colores no cambian */
+            else { if (!s_d3ObjRecFail) g_d3KWhy[2]++; s_d3ObjRecFail = 1; }
+        }
+    }
+    /* Segunda matriz nueva para el lote. */
+    {
+        uint32_t need = 0;
+        const struct LoadedVertex *vn = NULL;
+        if (tA != s_d3BufMser && tA != s_d3BufMserB) { need = tA; vn = a; }
+        else if (tB != 0 && tB != s_d3BufMser && tB != s_d3BufMserB) { need = tB; vn = vB; }
+        if (need != 0) {
+            s_d3BufMserB = need;
+            d3_compose_mvp(s_d3Mring[vn->gm], &s_d3BufMvp[4]);
+        }
+    }
+    if (!s_d3ShadeFilled) {
+        /* Valores "fijos" de las entradas SHADE: los del primer vértice. */
+        const struct LoadedVertex *f = a;
+        bool ua = cur.feat.opt_alpha;
+        for (int j = 0; j < cur.num_inputs && j < 7; j++) {
+            for (int k = 0; k < (ua ? 2 : 1); k++) {
+                uint8_t src = cur.comb->shader_input_mapping[k][j];
+                if (src != G_CCMUX_SHADE && src != G_CCMUX_SHADE_ALPHA) continue;
+                if (k == 0) {
+                    if (src == G_CCMUX_SHADE) {
+                        s_d3Draw.in[j + 1][0] = DKR_DIV255(f->color.r);
+                        s_d3Draw.in[j + 1][1] = DKR_DIV255(f->color.g);
+                        s_d3Draw.in[j + 1][2] = DKR_DIV255(f->color.b);
+                    } else {
+                        s_d3Draw.in[j + 1][0] = s_d3Draw.in[j + 1][1] =
+                            s_d3Draw.in[j + 1][2] = DKR_DIV255(f->color.a);
+                    }
+                } else {
+                    s_d3Draw.in[j + 1][3] = DKR_DIV255(f->color.a);
+                }
+            }
+        }
+        s_d3ShadeFilled = true;
+    }
+    int16_t *o = (int16_t *)buf_vbo + buf_vbo_num_tris * 24u;
+    const int vr = s_d3Key.varyRgb, va = s_d3Key.varyAlpha, ra = s_d3Key.rgbIsAlpha;
+    for (int i = 0; i < 3; i++, o += 8) {
+        const struct LoadedVertex *vt = vs[i];
+        uint8_t *cb = (uint8_t *)(o + 4);
+        o[0] = vt->gx; o[1] = vt->gy; o[2] = vt->gz;
+        o[3] = (vt->gser == s_d3BufMser) ? 0 : 4;   /* matriz A o B (shader) */
+        if (vr) {
+            if (ra) { cb[0] = cb[1] = cb[2] = vt->color.a; }
+            else { cb[0] = vt->color.r; cb[1] = vt->color.g; cb[2] = vt->color.b; }
+        } else {
+            cb[0] = cb[1] = cb[2] = 255;
+        }
+        cb[3] = va ? vt->color.a : 255;
+        o[6] = (int16_t)uvs[i]->u;
+        o[7] = (int16_t)uvs[i]->v;
+    }
+    buf_vbo_len += 12;   /* 3 vértices x 16 bytes = 12 floats de espacio */
+    buf_vbo_num_tris++;
+    g_d3GpuTris++;
+    g_d3TriOut++;
+    return true;
+}
+#endif
+
 static void dkr_sp_vertex_raw(const Vertex *verts, int n, bool append,
                           const float (*position_overrides)[3],
                           const struct RGBA *color_overrides) {
@@ -5487,11 +5912,51 @@ static void dkr_sp_vertex_raw(const Vertex *verts, int n, bool append,
 
 #if defined(__3DS__)
     const bool d3_lite_vertices = !g_pcRemasterFX && !gfx_world_fx_trace_enabled();
+    /* Vértices por GPU: sin transformar en la CPU (se guarda el vértice del
+     * juego y la matriz en un anillo); billboards y sustituciones, como antes. */
+    const bool d3_gpu_load = d3_gpu_want() && g_c3dGpuVtxOk && d3_lite_vertices &&
+                             !rsp.billboard && position_overrides == NULL;
+    if (d3_gpu_load) {
+        if (s_d3Mcur < 0 || memcmp(s_d3Mring[s_d3Mcur], m, sizeof(s_d3Mring[0])) != 0) {
+            s_d3Mcur = (s_d3Mcur + 1) % D3_MRING;
+            memcpy(s_d3Mring[s_d3Mcur], m, sizeof(s_d3Mring[0]));
+            s_d3MringSer[s_d3Mcur] = ++s_d3Mser;
+            g_d3GpuMtx++;
+        }
+    }
+    if (rsp.billboard) d3_vtx_clip(&rsp.loaded[0]);  /* ancla del billboard */
 #endif
     for (int i = 0; i < n; i++) {
         int di = dest + i;
         if (di < 0 || di >= DKR_MAX_VERTICES) continue;
         struct LoadedVertex *d = &rsp.loaded[di];
+#if defined(__3DS__)
+        if (d3_gpu_load) {
+            d->gx = verts[i].x; d->gy = verts[i].y; d->gz = verts[i].z;
+            d->gok = 1;
+            d->glazy = 1;
+            d->gm = (uint8_t)s_d3Mcur;
+            d->gser = s_d3Mser;
+            d->gord = s_kcVtxOrd;
+            d->model_x = verts[i].x; d->model_y = verts[i].y; d->model_z = verts[i].z;
+            d->world_x = d->world_y = d->world_z = 0.0f;
+            d->world_valid = false;
+            d->normal_x = d->normal_y = d->normal_z = 0.0f;
+            if (color_overrides != NULL) {
+                d->color = color_overrides[i];
+            } else {
+                d->color.r = verts[i].r;
+                d->color.g = verts[i].g;
+                d->color.b = verts[i].b;
+                d->color.a = verts[i].a;
+            }
+            d->u = 0.0f; d->v = 0.0f;
+            d->fog = 0;
+            continue;
+        }
+        d->gok = 0;
+        d->glazy = 0;
+#endif
         float x = verts[i].x, y = verts[i].y, z = verts[i].z;
         if (position_overrides != NULL) {
             x = position_overrides[i][0];
@@ -5671,12 +6136,21 @@ static void dkr_sp_polygon_raw(const Triangle *tris, int num_tris, bool tex_enab
 #if defined(__3DS__)
     g_d3PolyCalls++;
     g_d3TriIn += (uint32_t)num_tris;
+    if (s_d3Obj) g_d3ObjLots[s_d3Obj - 1]++;
+    if (s_d3Trk == 1 || s_d3Trk == 2) {
+        g_d3TrkLots[s_d3Trk - 1]++;
+        g_d3TrkTris[s_d3Trk - 1] += (uint32_t)num_tris;
+    }
     /* Camino rápido de 3DS: sin efectos de PC (remaster, sombras, trazas),
      * se descartan los triángulos de espaldas ANTES de copiar sus vértices y
      * los que pasan se envían sin copiar (punteros a rsp.loaded). */
     extern int g_d3FastTri;
     const bool fast3ds = g_d3FastTri && !g_pcRemasterFX && !gfx_world_fx_trace_enabled() &&
                          !dkr_trace_this_frame && dkr_clip_mode_get() != 2;
+    /* Vértices por GPU: solo lotes en escritura directa y sin u/v que se
+     * desplazan entre imágenes (esos siguen por la CPU). */
+    const bool gpu3ds = fast3ds && d3_gpu_want() && g_c3dGpuVtxOk && s_d3Key.direct &&
+                        cur.comb != NULL && uv_offset == NULL;
 #endif
 
     for (int i = 0; i < num_tris; i++) {
@@ -5688,6 +6162,24 @@ static void dkr_sp_polygon_raw(const Triangle *tris, int num_tris, bool tex_enab
         }
 
 #if defined(__3DS__)
+        if (gpu3ds) {
+            struct LoadedVertex *pa = &rsp.loaded[i0];
+            struct LoadedVertex *pb = &rsp.loaded[i1];
+            struct LoadedVertex *pc = &rsp.loaded[i2];
+            if ((pa->gok & pb->gok & pc->gok) &&
+                pa->gser == s_d3MringSer[pa->gm] &&
+                pb->gser == s_d3MringSer[pb->gm] &&
+                pc->gser == s_d3MringSer[pc->gm] &&
+                d3_gpu_tri(pa, pb, pc, t)) {
+                emitted++;
+                continue;
+            }
+            g_d3GpuCpuTris++;
+        }
+        /* Por la CPU: hace falta x/y/z/w (vértices cargados para la GPU). */
+        d3_vtx_clip(&rsp.loaded[i0]);
+        d3_vtx_clip(&rsp.loaded[i1]);
+        d3_vtx_clip(&rsp.loaded[i2]);
         if (fast3ds) {
             struct LoadedVertex *pa = &rsp.loaded[i0];
             struct LoadedVertex *pb = &rsp.loaded[i1];
@@ -8379,6 +8871,1082 @@ static void d3_load_tlut_t(uint8_t tile, uint32_t uls, uint32_t ult, uint32_t lr
 #define dkr_dp_load_tile d3_load_tile_t
 #define dkr_dp_load_tlut d3_load_tlut_t
 #endif
+#if defined(__3DS__)
+static inline uint64_t d3_fnv(uint64_t h, const void *p, size_t n) {
+    const uint8_t *b = (const uint8_t *)p;
+    for (size_t i = 0; i < n; i++) h = (h ^ b[i]) * 1099511628211ull;
+    return h;
+}
+static inline uint64_t d3_fnv32(uint64_t h, uint32_t w) {
+    h = (h ^ (w & 0xFFFFu)) * 1099511628211ull;
+    return (h ^ (w >> 16)) * 1099511628211ull;
+}
+
+/* Marca de inicio de un trozo de pista. Devuelve el comando por el que sigue
+ * el recorrido: el mismo (dibujar normal) o la marca de fin (trozo repetido). */
+static Gfx *d3_seg_begin(Gfx *cmd, int depth) {
+    (void)depth;
+    gfx_flush();
+    if (s_d3SegRecOn) g_d3SegDec[13]++;
+    s_d3SegRecOn = 0;
+    if (!g_d3SegCompile || !g_c3dGpuVtxOk || dkr_replay_pass || g_pcRemasterFX ||
+        gfx_world_fx_trace_enabled() || dkr_trace_this_frame)
+        return cmd;
+    int id = (int)(cmd->words.w1 & 0xFFFFu);
+    if (id >= D3_SEG_MAX) return cmd;
+    if (s_d3Seg == NULL) {
+        s_d3Seg = (D3Seg *)calloc(D3_SEG_MAX, sizeof(D3Seg));
+        if (s_d3Seg == NULL) return cmd;
+    }
+    /* Huella: órdenes hasta la marca de fin + vértices + estado heredado. */
+    uint64_t h = 1469598103934665603ull;
+    Gfx *p = cmd + 1, *end = NULL;
+    for (int k = 0; k < 4096; k++, p++) {
+        if (!dkr_room_for(p, sizeof(Gfx)) || !dkr_dl_command_aligned(p)) return cmd;
+        uint8_t op = (uint8_t)C0(p, 24, 8);
+        if (op == (uint8_t)G_ENDDL) return cmd;
+        if (op == (uint8_t)G_NOOP && (uint32_t)p->words.w1 == 0x3D5F0000u) { end = p; break; }
+        h = d3_fnv32(h, p->words.w0);
+        h = d3_fnv32(h, p->words.w1);
+        if (op == (uint8_t)G_VTX) {
+            uint8_t pv = (uint8_t)C0(p, 16, 8);
+            int n = ((pv >> 3) & 0x1f) + 1;
+            const Vertex *v = (const Vertex *)dkr_resolve(p->words.w1);
+            if (v == NULL) return cmd;
+            size_t room = dkr_arena_room(v);
+            if (room != (size_t)-1 && room < (size_t)n * sizeof(Vertex)) return cmd;
+            h = d3_fnv(h, v, (size_t)n * sizeof(Vertex));
+        }
+    }
+    if (end == NULL) return cmd;
+    const uint64_t hcOnly = h;
+    {
+        uint32_t st[12];
+        memset(st, 0, sizeof(st));
+        memcpy(&st[0], &rdp.prim_color, 4);
+        memcpy(&st[1], &rdp.env_color, 4);
+        /* 14/12: sin niebla (Old: g_d3Fog = 0) su color no se usa al dibujar;
+         * con Taj cambia en cada imagen (MEDIDO scam niebla=7,7) y los trozos
+         * nunca se repetían. */
+        if (g_d3Fog) memcpy(&st[2], &rdp.fog_color, 4);
+        /* Solo lo heredado que el trozo no vuelve a poner y no cambia de un
+         * trozo a otro (los modos de dibujo los pone el rendermode_reset +
+         * el material del primer lote). */
+        st[3] = rsp.geometry_mode & (G_CULL_FRONT | G_CULL_BACK);
+        /* 14/12: igual que el color: sin niebla no se usa (MEDIDO scam fmul=10,4
+         * cuando Taj viene hacia ti). */
+        st[4] = g_d3Fog ? ((uint32_t)(uint16_t)rsp.fog_mul | ((uint32_t)(uint16_t)rsp.fog_offset << 16)) : 0u;
+        st[5] = (uint32_t)rsp.active_slot | (rsp.billboard ? 0x100u : 0u) |
+                (rdp.view.viewport_flip_x ? 0x200u : 0u) | ((uint32_t)rsp.draw_space << 16);
+        st[6] = (uint32_t)g_d3FarClamp | ((uint32_t)g_d3Fog << 4) | ((uint32_t)g_d3GpuVtx << 8);
+        st[7] = rsp.tex_scale_s | ((uint32_t)rsp.tex_scale_t << 16);
+        h = d3_fnv(h, st, sizeof(st));
+        if (s_d3SegLastHc == NULL) {
+            s_d3SegLastHc = (uint64_t *)calloc(D3_SEG_MAX, sizeof(uint64_t));
+            s_d3SegLastSt = calloc(D3_SEG_MAX, sizeof(*s_d3SegLastSt));
+        }
+        if (s_d3SegLastHc != NULL && s_d3SegLastSt != NULL && s_d3Seg != NULL &&
+            !(s_d3Seg[id].valid && s_d3Seg[id].key == h)) {
+            if (s_d3SegLastHc[id] != 0) {
+                int why = -1;
+                if (s_d3SegLastHc[id] != hcOnly) why = 0;
+                else for (int k = 0; k < 8; k++) if (s_d3SegLastSt[id][k] != st[k]) { why = 1 + k; break; }
+                if (why >= 0) g_d3SegWhy[why]++;
+            }
+            s_d3SegLastHc[id] = hcOnly;
+            memcpy(s_d3SegLastSt[id], st, sizeof(uint32_t) * 8);
+        }
+    }
+    D3Seg *e = &s_d3Seg[id];
+    uint32_t epoch = gfx_c3dc_epoch();
+    if (!e->valid) g_d3SegDec[1]++;
+    else if (e->key != h) g_d3SegDec[2]++;
+    else if (e->epoch != epoch) g_d3SegDec[3]++;
+    if (e->valid && e->key == h && e->epoch == epoch && gfx_c3dc_ok(e->start, e->count, epoch)) {
+        g_d3SegDec[0]++;
+        float R[8][4];
+        d3_compose_mvp(rsp.mtx[rsp.active_slot], R);
+        memcpy(R[4], R[0], sizeof(float) * 16);
+        gfx_c3dc_replay(e->start, e->count, (const float (*)[4])R);
+        g_d3SegRep++;
+        e->norep = 0;
+        return end;   /* el bucle hace cmd++ después de la marca de fin */
+    }
+    if (e->valid && e->key == h && e->epoch == epoch) g_d3SegDec[4]++;
+    e->valid = 0;
+    if (e->cool > 0) { e->cool--; g_d3SegCool++; g_d3SegDec[5]++; return cmd; }
+    /* Trozo que cambia en cada imagen (textura animada, luces que
+     * parpadean...): grabarlo una y otra vez solo gasta. Descansa. */
+    if (e->norep >= 3) { e->norep = 0; e->cool = 120; g_d3SegCool++; g_d3SegDec[6]++; return cmd; }
+    e->norep++;
+    if (!gfx_c3dc_rec_begin()) { g_d3SegDec[8]++; return cmd; }
+    g_d3SegDec[7]++;
+    s_d3SegRecOn = 1;
+    s_d3SegRecFail = 0;
+    s_d3SegRecId = id;
+    s_d3SegRecKey = h;
+    s_d3SegRecMser = 0;
+    return cmd;
+}
+
+/* Medidor "objs": huella del objeto sin matrices ni vértices. */
+/* ---- A2.2: repetir un kart grabado ------------------------------------ */
+static void dkr_run_dl(Gfx *cmd, int depth, int limit);
+static int s_kRec = -1, s_kN, s_kVr, s_kVa, s_kRa, s_kCull, s_kEnd;
+static uint16_t s_kAord = 0xFFFFu, s_kBord = 0xFFFFu;   /* opción 1: cargas G_VTX de las matrices A/B */
+/* Medidor "krep" (14/12): dónde se va el tiempo al REPETIR un kart.
+ * Tk: 0 total repetición, 1 G_MTX, 2 G_VTX, 3 G_MOVEWORD, 4 triángulos
+ * (d3_k_tris, incluye enviar), 5 partes normales (sprites/CPU), 6 huella
+ * en d3_obj_begin (todos los karts, no entra en "karts ms"), 7 enviar
+ * (d3_k_flush → citro3d), 8 resto del bucle. N: 0 karts repetidos,
+ * 1 G_MTX, 2 G_VTX, 3 G_MOVEWORD, 4 gSPPolygon, 5 triángulos, 6 partes
+ * normales, 7 dibujos enviados, 8 vértices cargados. */
+uint64_t g_d3KRtk[14];   /* + 11 sync, 12 run G_DL, 13 guardar/restaurar+flush */   /* + 9 partes normales G_DL, 10 partes normales gSPPolygon CPU */
+uint32_t g_d3KRn[13];  /* + 12 órdenes que re-ejecuta d3_obj_sync */    /* + 9 dibujos seguidos con el MISMO estado, 10 normales G_DL, 11 normales CPU */
+/* 14/12: los medidores finos (krep/kenv/ksprite...) solo miden en modo
+ * técnico; en modo normal no llaman a svcGetSystemTick (es una llamada al
+ * sistema, ~1500 por imagen). main_3ds.c pone g_d3Fine = modo técnico. */
+int g_d3Fine = 0;
+#define D3TK() (g_d3Fine ? svcGetSystemTick() : 0)
+extern int gfx_c3dc_same_state(int a, int b);
+static uint32_t s_kA, s_kB;
+static float s_kMvp[8][4];
+static int16_t s_kBuf[DKR_MAX_BUFFERED * 24];
+/* Envía el lote en curso (estado grabado s_kRec + vértices de esta imagen). */
+/* ---- Opción 1 (14/12): kart entero guardado ------------------------------
+ * Si todos los vértices (G_VTX de más de 1 vértice) y triángulos del kart
+ * traen los mismos datos que cuando se guardó, sus lotes ya empaquetados
+ * (s_kBuf) se dibujan tal cual con las matrices de ESTA imagen, sin cargar
+ * vértices ni preparar triángulos. G_MTX/G_MOVEWORD y las cargas de 1
+ * vértice (anclas de sprites) se siguen ejecutando; la matriz de cada lote
+ * es la que estaba activa en la carga G_VTX que lo alimentó. MEDIDO 2DS en
+ * GET READY: 219 de 220 cargas iguales. R + Arriba + tocar lo apaga (modo técnico). */
+int g_d3KCache = 1;
+uint32_t g_d3KCHit, g_d3KCBuild, g_d3KCMiss, g_d3KCBad;
+/* Por qué no se guardó (medidor kcmal): 0 lotes de más, 1 vértices de más,
+ * 2 matriz A sin carga, 3 matriz B sin carga, 4 triángulos perdidos,
+ * 5 gSPPolygon por CPU / datos no válidos, 6 sin lotes, 7 demasiadas
+ * cargas, 8 al repetir no cuadran las cargas, 9 memoria. */
+uint32_t g_d3KCWhy[10];
+#define KC_MAXLOT 160
+#define KC_MAXV   256
+#define KC_BUFV   8192
+#define KC_SRC    65536
+typedef struct { int rec, off, n, pos; uint16_t va, vb; } D3KCLot;
+typedef struct {
+    uint32_t eid, estart, epoch;
+    uint64_t ekey;
+    int valid;
+    int nLot, nV, bufV, srcLen;
+    D3KCLot *lot;
+    int16_t *buf;
+    uint8_t *src;
+} D3KC;
+static D3KC *s_d3KC;                 /* uno por entrada de s_d3KEnt */
+/* 15/12: soltar los "guardados enteros" (lotes/vértices/órdenes de cada
+ * objeto) al descargar una pista. Antes nunca se liberaban: con muchas pistas
+ * y partidas en red seguidas la 2DS se quedaba sin memoria (MEDIDO: bloque
+ * libre 576 KB -> 0 KB -> 64 KB en 3 partidas) y se desincronizaba.
+ * Solo llamar con el dibujo detenido (unload_level_game, tras gfxtask_wait). */
+void gfx_d3_kc_release_all(void) {
+    int i;
+    if (s_d3KC == NULL) return;
+    for (i = 0; i < D3_KENT; i++) {
+        D3KC *kc = &s_d3KC[i];
+        free(kc->lot);
+        free(kc->buf);
+        free(kc->src);
+        memset(kc, 0, sizeof(*kc));
+    }
+}
+static int s_kcBuilding, s_kcCur, s_kcBad, s_kcNLot, s_kcBufV, s_kcNV;
+static D3KCLot s_kcLot[KC_MAXLOT];
+static int16_t *s_kcBuf;             /* KC_BUFV vértices compactos */
+static uint8_t *s_kcSrc;             /* KC_SRC bytes */
+static float s_kcMatV[KC_MAXV][4][4];
+static void d3_kc_capture(void) {
+    if (s_kcNLot >= KC_MAXLOT) { if (!s_kcBad) g_d3KCWhy[0]++; s_kcBad = 1; return; }
+    if (s_kcBufV + s_kN > KC_BUFV) { if (!s_kcBad) g_d3KCWhy[1]++; s_kcBad = 1; return; }
+    const int va = s_kAord != 0xFFFFu ? (int)s_kAord : -1;
+    const int vb = (s_kB != 0 && s_kBord != 0xFFFFu) ? (int)s_kBord : -1;
+    if (va < 0 || va >= KC_MAXV) { if (!s_kcBad) g_d3KCWhy[2]++; s_kcBad = 1; return; }
+    if (s_kB != 0 && (vb < 0 || vb >= KC_MAXV)) { if (!s_kcBad) g_d3KCWhy[3]++; s_kcBad = 1; return; }
+    D3KCLot *L = &s_kcLot[s_kcNLot++];
+    L->rec = s_kRec;
+    L->off = s_kcBufV;
+    L->n = s_kN;
+    L->pos = s_kcCur;
+    L->va = (uint16_t)va;
+    L->vb = s_kB != 0 ? (uint16_t)vb : 0xFFFFu;
+    memcpy(s_kcBuf + (size_t)s_kcBufV * 8, s_kBuf, (size_t)s_kN * 16u);
+    s_kcBufV += s_kN;
+}
+static void d3_k_flush(void) {
+    if (s_kN > 0 && s_kRec >= 0 && s_kcBuilding) d3_kc_capture();
+    if (s_kN > 0 && s_kRec >= 0) {
+        uint64_t t0 = D3TK();
+        gfx_c3dc_dyn_draw(s_kRec, s_kBuf, (size_t)s_kN, (const float (*)[4])s_kMvp);
+        g_d3KRtk[7] += D3TK() - t0;
+        g_d3KRn[7]++;
+    }
+    s_kN = 0;
+}
+/* Empieza el lote grabado "rec" (vacío, sin matrices). */
+static bool d3_k_open(int rec) {
+    if (s_kRec >= 0 && s_kN > 0 && gfx_c3dc_same_state(s_kRec, rec)) g_d3KRn[9]++;
+    d3_k_flush();
+    s_kRec = rec;
+    s_kA = s_kB = 0;
+    s_kCull = -1;
+    if (rec >= s_kEnd || !gfx_c3dc_rec_info(rec, &s_kVr, &s_kVa, &s_kRa)) {
+        s_kRec = -1;
+        return false;
+    }
+    return true;
+}
+/*
+ * Triángulos de un gSPPolygon. "lot" = el lote donde empezó al grabar. Se
+ * reparten con LAS MISMAS reglas que d3_gpu_tri al grabar (lote nuevo si
+ * cambian las caras ocultas, si las matrices no caben o si se llena), así
+ * cada lote cae en su dibujo grabado.
+ */
+static void d3_k_tris(const Gfx *p, int lot) {
+    uint8_t pp = (uint8_t)C0(p, 16, 8);
+    int num = ((pp >> 4) & 0xf) + 1;
+    const Triangle *tris = (const Triangle *)dkr_resolve(p->words.w1);
+    if (tris == NULL || (((uintptr_t)tris & (_Alignof(Triangle) - 1u)) != 0u)) { g_d3KLost++; return; }
+    {
+        size_t room = dkr_arena_room(tris);
+        if (room != (size_t)-1 && (size_t)num * sizeof(Triangle) > room) { g_d3KLost++; return; }
+    }
+    if (lot != s_kRec) {
+        if (!d3_k_open(lot)) { g_d3KLost++; return; }
+    }
+    const int flipInv = (rdp.view.viewport_flip_x ? 1 : 0) ^ (g_d3GpuVtx == 2 ? 1 : 0);
+    g_d3KRn[5] += (uint32_t)num;
+    for (int i = 0; i < num; i++) {
+        const Triangle *t = &tris[i];
+        if (t->vi0 >= DKR_MAX_VERTICES || t->vi1 >= DKR_MAX_VERTICES || t->vi2 >= DKR_MAX_VERTICES) continue;
+        const struct LoadedVertex *vs[3] = { &rsp.loaded[t->vi0], &rsp.loaded[t->vi1], &rsp.loaded[t->vi2] };
+        bool ok = true;
+        for (int k = 0; k < 3; k++)
+            if (!vs[k]->gok || vs[k]->gser != s_d3MringSer[vs[k]->gm]) ok = false;
+        if (!ok) { g_d3KLost++; continue; }
+        uint32_t tA = vs[0]->gser, tB = 0;
+        const struct LoadedVertex *vA = vs[0], *vB = NULL;
+        for (int k = 1; k < 3; k++) {
+            if (vs[k]->gser == tA) continue;
+            if (tB == 0) { tB = vs[k]->gser; vB = vs[k]; }
+            else if (vs[k]->gser != tB) ok = false;
+        }
+        if (!ok) { g_d3KLost++; continue; }   /* 3 matrices: al grabar fue por la CPU */
+        const int cull = (t->flags & BACKFACE_DRAW) ? 0 : (flipInv ? 2 : 1);
+        /* ¿Cabe en el lote actual? (misma regla que d3_gpu_tri) */
+        bool fit = false;
+        if (s_kN > 0) {
+            bool aIn = (tA == s_kA || tA == s_kB);
+            bool bIn = (tB == 0 || tB == s_kA || tB == s_kB);
+            bool mfit = (aIn && bIn) ||
+                        (s_kB == 0 && ((aIn && !bIn) || (!aIn && (tB == 0 || tB == s_kA))));
+            fit = mfit && cull == s_kCull && s_kN / 3 + 1 <= DKR_MAX_BUFFERED;
+        }
+        if (!fit) {
+            if (s_kN > 0) {
+                /* Al grabar aquí empezó el lote siguiente. */
+                if (!d3_k_open(s_kRec + 1)) { g_d3KLost++; continue; }
+            }
+            s_kCull = cull;
+            s_kA = tA;
+            s_kAord = vA->gord;
+            s_kBord = 0xFFFFu;
+            s_kB = 0;
+            d3_compose_mvp(s_d3Mring[vA->gm], s_kMvp);
+            memcpy(s_kMvp[4], s_kMvp[0], sizeof(float) * 16);
+        }
+        /* Matriz B nueva para el lote (igual que al grabar). */
+        {
+            uint32_t need = 0;
+            const struct LoadedVertex *vn = NULL;
+            if (tA != s_kA && tA != s_kB) { need = tA; vn = vA; }
+            else if (tB != 0 && tB != s_kA && tB != s_kB) { need = tB; vn = vB; }
+            if (need != 0) {
+                s_kB = need;
+                s_kBord = vn->gord;
+                d3_compose_mvp(s_d3Mring[vn->gm], &s_kMvp[4]);
+            }
+        }
+        const TexCoords *uvs[3] = { &t->uv0, &t->uv1, &t->uv2 };
+        int16_t *o = s_kBuf + (size_t)s_kN * 8;
+        for (int k = 0; k < 3; k++, o += 8) {
+            const struct LoadedVertex *vt = vs[k];
+            uint8_t *cb = (uint8_t *)(o + 4);
+            o[0] = vt->gx; o[1] = vt->gy; o[2] = vt->gz;
+            o[3] = (vt->gser == s_kA) ? 0 : 4;
+            if (s_kVr) {
+                if (s_kRa) { cb[0] = cb[1] = cb[2] = vt->color.a; }
+                else { cb[0] = vt->color.r; cb[1] = vt->color.g; cb[2] = vt->color.b; }
+            } else {
+                cb[0] = cb[1] = cb[2] = 255;
+            }
+            cb[3] = s_kVa ? vt->color.a : 255;
+            o[6] = (int16_t)uvs[k]->u;
+            o[7] = (int16_t)uvs[k]->v;
+        }
+        s_kN += 3;
+    }
+}
+/* Ejecuta las órdenes de ESTADO saltadas en [from, to) para que el frontend
+ * quede como si hubiera recorrido todo (antes de una parte "normal"). */
+/* 14/12 (opción A): las órdenes que solo SOBRESCRIBEN un valor (colores,
+ * combinador, modo completo, recorte) se ejecutan solo si no hay otra igual
+ * más adelante antes del sprite: entre medias no se dibuja nada, así que el
+ * resultado es el mismo. Las sincronizaciones del RDP no hacen nada y se
+ * saltan. Las cargas de textura y los modos de geometría van todos. */
+uint32_t g_d3KSyncRun;   /* órdenes que sí se ejecutan (medidor ksprite) */
+static int d3_sync_kind(uint8_t op) {
+    switch (op) {
+        case (uint8_t)G_SETCOMBINE:     return 0;
+        case (uint8_t)G_SETENVCOLOR:    return 1;
+        case (uint8_t)G_SETPRIMCOLOR:   return 2;
+        case (uint8_t)G_SETFOGCOLOR:    return 3;
+        case (uint8_t)G_SETBLENDCOLOR:  return 4;
+        case (uint8_t)G_RDPSETOTHERMODE: return 5;
+        case (uint8_t)G_SETSCISSOR:     return 6;
+        default:                        return -1;
+    }
+}
+static void d3_obj_sync(Gfx *from, Gfx *to, int depth) {
+    /* Última aparición de cada orden de sobrescritura en [from, to). */
+    Gfx *last[7] = { NULL, NULL, NULL, NULL, NULL, NULL, NULL };
+    for (Gfx *q = from; q < to; q++) {
+        const int k = d3_sync_kind((uint8_t)C0(q, 24, 8));
+        if (k >= 0) last[k] = q;
+    }
+    for (Gfx *q = from; q < to; q++) {
+        uint8_t op = (uint8_t)C0(q, 24, 8);
+        if (op == (uint8_t)G_MTX || op == (uint8_t)G_VTX || op == (uint8_t)G_MOVEWORD ||
+            op == (uint8_t)G_TRIN || op == (uint8_t)G_DL || op == (uint8_t)G_NOOP ||
+            op == (uint8_t)G_RDPFULLSYNC || op == (uint8_t)G_RDPTILESYNC ||
+            op == (uint8_t)G_RDPPIPESYNC || op == (uint8_t)G_RDPLOADSYNC)
+            continue;
+        const int k = d3_sync_kind(op);
+        if (k >= 0 && last[k] != q) continue;   /* otra igual la pisa después */
+        g_d3KSyncRun++;
+        dkr_run_dl(q, depth, 1);
+    }
+}
+/* ---- Opción B (14/12): sprites de los karts grabados -----------------
+ * Los sprites enganchados al kart (G_DL a sprite->frames[n]: carga de
+ * textura + vértices fijos + 2 triángulos por trozo) se graban como un
+ * trozo de escenario (vértices + estado, UNA matriz) y se repiten con la
+ * matriz actual, sin re-ejecutar el estado saltado ni recorrer la sublista.
+ * Clave: kart (id, huella, grabación) + nº de sprite dentro del kart +
+ * sublista (dirección, órdenes y vértices) + billboard/matriz activa. Si
+ * algún triángulo va por la CPU (billboard), no se graba. */
+int g_d3SprCompile = 1;
+uint32_t g_d3SprRep, g_d3SprRec, g_d3SprFail, g_d3SprCool;
+#define D3_SENT 4096   /* 14/12: 512 -> 4096 (fotogramas de sprites animados x karts) */
+typedef struct {
+    uint64_t key;
+    uint32_t epoch;
+    int start, count;
+    uint8_t valid, norep, cool;
+} D3SEnt;
+static D3SEnt *s_d3SEnt;
+/* Diagnóstico "kscam": qué parte de la clave cambió en las regrabaciones
+ * (por sprite: kart id + nº). 0 kart (huella/grabación), 1 dirección de la
+ * sublista (fotograma), 2 estado (billboard/matriz/espejo), 3 contenido
+ * (órdenes/vértices), 4 sin cambio (clave igual, otra causa), 5 nuevo. */
+uint32_t g_d3SprWhy[6];
+uint64_t g_d3SprRepTk;   /* ticks de las repeticiones de sprite */
+#define D3_SDIAG 256
+static struct { uint32_t id; uint64_t hk, hs, hc; uint32_t dl; } *s_d3SDiag;
+static uint64_t s_d3SprHk, s_d3SprHs, s_d3SprHc;
+static uint32_t s_d3SprDl;
+static uint64_t d3_spr_key(const D3KEnt *e, int ord, const Gfx *p, bool *okOut) {
+    uint64_t h = 1469598103934665603ull;
+    *okOut = false;
+    h = d3_fnv32(h, e->id); h = d3_fnv32(h, (uint32_t)e->key); h = d3_fnv32(h, (uint32_t)(e->key >> 32));
+    /* Sin e->start: si el kart se vuelve a grabar con la MISMA huella, sus
+     * sprites siguen valiendo (la época ya protege si se vació la memoria). */
+    h = d3_fnv32(h, (uint32_t)ord);
+    s_d3SprHk = h;
+    s_d3SprDl = p->words.w1;
+    h = d3_fnv32(h, p->words.w1);
+    {
+        uint64_t hs = 1469598103934665603ull;
+        hs = d3_fnv32(hs, (uint32_t)rsp.active_slot | (rsp.billboard ? 0x100u : 0u) |
+                        (rdp.view.viewport_flip_x ? 0x200u : 0u) | ((uint32_t)rsp.draw_space << 16));
+        hs = d3_fnv32(hs, (uint32_t)g_d3FarClamp | ((uint32_t)g_d3Fog << 4) | ((uint32_t)g_d3GpuVtx << 8));
+        s_d3SprHs = hs;
+        h = d3_fnv32(h, (uint32_t)hs); h = d3_fnv32(h, (uint32_t)(hs >> 32));
+    }
+    const uint64_t hBeforeC = h;
+    s_d3SprHc = 0;
+    const Gfx *q = (const Gfx *)dkr_resolve(p->words.w1);
+    if (q == NULL) return h;
+    for (int k = 0; k < 96; k++, q++) {
+        if (!dkr_room_for(q, sizeof(Gfx)) || !dkr_dl_command_aligned(q)) return h;
+        uint8_t op = (uint8_t)C0(q, 24, 8);
+        h = d3_fnv32(h, q->words.w0);
+        h = d3_fnv32(h, q->words.w1);
+        if (op == (uint8_t)G_ENDDL) { *okOut = true; s_d3SprHc = h ^ hBeforeC; return h; }
+        if (op == (uint8_t)G_DL || op == (uint8_t)G_MTX || op == (uint8_t)G_MOVEWORD) return h;
+        if (op == (uint8_t)G_VTX) {
+            uint8_t pv = (uint8_t)C0(q, 16, 8);
+            int n = ((pv >> 3) & 0x1f) + 1;
+            const Vertex *v = (const Vertex *)dkr_resolve(q->words.w1);
+            if (v == NULL) return h;
+            size_t room = dkr_arena_room(v);
+            if (room != (size_t)-1 && room < (size_t)n * sizeof(Vertex)) return h;
+            h = d3_fnv(h, v, (size_t)n * sizeof(Vertex));
+        }
+    }
+    return h;
+}
+
+/* Diagnóstico "kvtx" (14/12, opción 1): en los karts repetidos, ¿cuántas
+ * cargas de vértices (G_VTX) traen los MISMOS datos que en la imagen
+ * anterior? Si casi todas, se pueden guardar ya preparadas. Solo en modo
+ * técnico (g_d3Fine). */
+uint32_t g_d3KVtxN, g_d3KVtxSame, g_d3KVtxApp, g_d3KVtxKartSame;
+uint64_t g_d3KVtxHashTk;
+#define D3_KVH 4096
+static struct { uint32_t tag, h; } *s_d3KVh;
+static uint32_t d3_vtx_hash(const Gfx *p, uint32_t *nOut) {
+    uint8_t pv = (uint8_t)C0(p, 16, 8);
+    int n = ((pv >> 3) & 0x1f) + 1;
+    *nOut = (uint32_t)n;
+    const uint16_t *v = (const uint16_t *)dkr_resolve(p->words.w1);
+    if (v == NULL || (((uintptr_t)v) & 1u)) return 0;
+    size_t room = dkr_arena_room(v);
+    if (room != (size_t)-1 && room < (size_t)n * 10u) return 0;
+    uint32_t h = 2166136261u;
+    for (int i = 0; i < n * 5; i++) h = (h ^ v[i]) * 16777619u;
+    return h ^ (uint32_t)n;
+}
+
+/* Recorre los datos de vértices (G_VTX de >1) y triángulos (gSPPolygon que
+ * van a lote) del kart. mode 0: copiar a dst (devuelve bytes, -1 si no
+ * cabe/no vale); mode 1: comparar con dst/len (devuelve 1 igual, 0 no). */
+static int d3_kc_walk(Gfx *cmd, Gfx *end, const D3KEnt *e, int mode, uint8_t *dst, int len) {
+    int off = 0, trin = 0;
+    for (Gfx *p = cmd + 1; p < end; p++) {
+        uint8_t op = (uint8_t)C0(p, 24, 8);
+        const void *src = NULL;
+        size_t n = 0;
+        if (op == (uint8_t)G_VTX) {
+            uint8_t pv = (uint8_t)C0(p, 16, 8);
+            int nv = ((pv >> 3) & 0x1f) + 1;
+            /* 14/12: también las de 1 vértice (algunos lotes usan ese vértice;
+             * MEDIDO kcmal 2=1,0 3=1,0). */
+            src = dkr_resolve(p->words.w1);
+            n = (size_t)nv * sizeof(Vertex);
+        } else if (op == (uint8_t)G_TRIN) {
+            uint16_t lot = trin < e->mapLen ? s_d3KMap[e->mapOff + trin] : 0xFFFFu;
+            trin++;
+            if (lot == 0xFFFEu) return mode == 0 ? -1 : 0;   /* triángulos por CPU: no */
+            if (lot == 0xFFFFu) continue;
+            uint8_t pp = (uint8_t)C0(p, 16, 8);
+            int num = ((pp >> 4) & 0xf) + 1;
+            src = dkr_resolve(p->words.w1);
+            n = (size_t)num * sizeof(Triangle);
+        } else {
+            continue;
+        }
+        if (src == NULL) return mode == 0 ? -1 : 0;
+        {
+            size_t room = dkr_arena_room(src);
+            if (room != (size_t)-1 && room < n) return mode == 0 ? -1 : 0;
+        }
+        if (mode == 0) {
+            if (off + (int)n > len) return -1;
+            memcpy(dst + off, src, n);
+        } else {
+            if (off + (int)n > len || memcmp(dst + off, src, n) != 0) return 0;
+        }
+        off += (int)n;
+    }
+    if (mode == 0) return off;
+    return off == len ? 1 : 0;
+}
+
+static Gfx *d3_obj_replay(Gfx *cmd, Gfx *end, int depth, const D3KEnt *e) {
+    Gfx *sync = cmd + 1;   /* estado ya aplicado hasta aquí */
+    int trin = 0;
+    s_d3ObjRepOn = 1;
+    s_d3ObjDepth = depth;
+    s_d3ObjInHole = 0;
+    s_kRec = -1; s_kN = 0; s_kA = s_kB = 0;
+    s_kEnd = e->start + e->count;
+    int sprOrd = 0;
+    int vOrd = 0, vAllSame = 1;
+    /* Opción 1: ¿kart entero guardado? */
+    D3KC *kc = NULL;
+    int useKC = 0, kcLi = 0, kcV = 0;
+    const uint32_t kcLost0 = g_d3KLost;
+    s_kcBuilding = 0;
+    /* 15/12: g_d3KCache 1 = solo karts, 2 = también otros objetos (Old). */
+    if (g_d3KCache && (((e->id - 1u) >> 16) == 1u || g_d3KCache >= 2)) {
+        if (s_d3KC == NULL) s_d3KC = (D3KC *)calloc(D3_KENT, sizeof(D3KC));
+        if (s_kcBuf == NULL) s_kcBuf = (int16_t *)malloc((size_t)KC_BUFV * 16u);
+        if (s_kcSrc == NULL) s_kcSrc = (uint8_t *)malloc(KC_SRC);
+        if (s_d3KC != NULL && s_kcBuf != NULL && s_kcSrc != NULL) {
+            kc = &s_d3KC[e - s_d3KEnt];
+            if (kc->valid && kc->eid == e->id && kc->ekey == e->key &&
+                kc->estart == (uint32_t)e->start && kc->epoch == gfx_c3dc_epoch() &&
+                d3_kc_walk(cmd, end, e, 1, kc->src, kc->srcLen) == 1) {
+                useKC = 1;
+                g_d3KCHit++;
+            } else {
+                if (kc->valid) g_d3KCMiss++;
+                s_kcBuilding = 1;
+                s_kcBad = 0;
+                s_kcNLot = 0; s_kcBufV = 0; s_kcNV = 0;
+            }
+        }
+    }
+    const uint64_t tR0 = D3TK();
+    uint64_t tIn = 0;   /* ticks ya repartidos en 1..5 */
+    g_d3KRn[0]++;
+    gfx_c3dc_dyn_begin();
+    for (Gfx *p = cmd + 1; p < end; p++) {
+        uint8_t op = (uint8_t)C0(p, 24, 8);
+        s_kcCur = (int)(p - cmd);
+        if (useKC) {
+            /* Lotes guardados que tocaban aquí (mismo orden que al guardar). */
+            while (kcLi < kc->nLot && kc->lot[kcLi].pos <= s_kcCur) {
+                const D3KCLot *L = &kc->lot[kcLi++];
+                float R[8][4];
+                d3_compose_mvp((const float (*)[4])s_kcMatV[L->va], R);
+                if (L->vb == 0xFFFFu) memcpy(R[4], R[0], sizeof(float) * 16);
+                else d3_compose_mvp((const float (*)[4])s_kcMatV[L->vb], &R[4]);
+                gfx_c3dc_dyn_draw(L->rec, kc->buf + (size_t)L->off * 8, (size_t)L->n,
+                                  (const float (*)[4])R);
+            }
+            if (op == (uint8_t)G_VTX) {
+                const int nv = (((uint8_t)C0(p, 16, 8) >> 3) & 0x1f) + 1;
+                if (kcV < KC_MAXV)
+                    memcpy(s_kcMatV[kcV], rsp.mtx[rsp.active_slot], sizeof(s_kcMatV[0]));
+                kcV++;
+                if (nv > 1) continue;   /* guardado: no se carga */
+            } else if (op == (uint8_t)G_TRIN) {
+                trin++;                 /* todos van a lotes guardados */
+                continue;
+            }
+        }
+        if (op == (uint8_t)G_MTX || op == (uint8_t)G_VTX || op == (uint8_t)G_MOVEWORD) {
+            const int c = op == (uint8_t)G_MTX ? 1 : (op == (uint8_t)G_VTX ? 2 : 3);
+            if (c == 2 && g_d3Fine) {
+                if (s_d3KVh == NULL) s_d3KVh = calloc(D3_KVH, sizeof(*s_d3KVh));
+                const uint64_t th0 = svcGetSystemTick();
+                uint32_t nv = 0;
+                const uint32_t vh = d3_vtx_hash(p, &nv);
+                g_d3KVtxHashTk += svcGetSystemTick() - th0;
+                g_d3KVtxN++;
+                if (C0(p, 16, 8) & 1u) g_d3KVtxApp++;
+                if (s_d3KVh != NULL) {
+                    const uint32_t tag = e->id * 131u + (uint32_t)vOrd + 1u;
+                    const uint32_t slot = (tag ^ (tag >> 12)) & (D3_KVH - 1);
+                    if (s_d3KVh[slot].tag == tag && s_d3KVh[slot].h == vh) g_d3KVtxSame++;
+                    else vAllSame = 0;
+                    s_d3KVh[slot].tag = tag;
+                    s_d3KVh[slot].h = vh;
+                }
+                vOrd++;
+            }
+            const uint64_t t0 = D3TK();
+            if (c == 2) g_d3KRn[8] += (uint32_t)(((uint32_t)C0(p, 19, 5)) + 1u);
+            if (c == 2 && s_kcBuilding) {
+                /* Solo las cargas de >1 vértice se guardan; las de 1 (anclas
+                 * de sprites) se ejecutan siempre y no alimentan lotes guardados. */
+                const int nv1 = (((uint8_t)C0(p, 16, 8) >> 3) & 0x1f) + 1;
+                (void)nv1;
+                s_kcVtxOrd = (s_kcNV < KC_MAXV) ? (uint16_t)s_kcNV : 0xFFFFu;
+                if (s_kcNV >= KC_MAXV) s_kcBad = 1;
+            }
+            dkr_run_dl(p, depth, 1);          /* matrices, vértices, billboard, etc. */
+            if (c == 2) {
+                s_kcVtxOrd = 0xFFFFu;
+                if (s_kcBuilding) s_kcNV++;
+            }
+            const uint64_t dt = D3TK() - t0;
+            g_d3KRtk[c] += dt; tIn += dt; g_d3KRn[c]++;
+            continue;
+        }
+        bool normal = false;
+        if (op == (uint8_t)G_TRIN) {
+            uint16_t lot = trin < e->mapLen ? s_d3KMap[e->mapOff + trin] : 0xFFFFu;
+            trin++;
+            g_d3KRn[4]++;
+            if (lot == 0xFFFEu) normal = true;                       /* por la CPU */
+            else {
+                if (lot != 0xFFFFu) {
+                    const uint64_t t0 = D3TK();
+                    d3_k_tris(p, e->start + (int)lot);
+                    const uint64_t dt = D3TK() - t0;
+                    g_d3KRtk[4] += dt; tIn += dt;
+                }
+                continue;
+            }
+        }
+        if (op == (uint8_t)G_DL) normal = true;                      /* sprite */
+        if (normal) {
+            const uint64_t tN0 = D3TK();
+            const int nk = (op == (uint8_t)G_DL) ? 9 : 10;
+            g_d3KRn[6]++;
+            g_d3KRn[nk + 1]++;
+            /* Opción B: ¿sprite ya grabado? */
+            D3SEnt *se = NULL;
+            uint64_t sk = 0;
+            if (op == (uint8_t)G_DL && g_d3SprCompile) {
+                bool kok = false;
+                sk = d3_spr_key(e, sprOrd, p, &kok);
+                sprOrd++;
+                if (s_d3SEnt == NULL) s_d3SEnt = (D3SEnt *)calloc(D3_SENT, sizeof(D3SEnt));
+                if (kok && s_d3SEnt != NULL) {
+                    se = &s_d3SEnt[(uint32_t)(sk ^ (sk >> 23)) & (D3_SENT - 1)];
+                    const uint32_t ep = gfx_c3dc_epoch();
+                    if (se->valid && se->key == sk && se->epoch == ep &&
+                        gfx_c3dc_ok(se->start, se->count, ep)) {
+                        float R[8][4];
+                        const uint64_t tP0 = D3TK();
+                        d3_k_flush();
+                        gfx_c3dc_dyn_end();
+                        d3_compose_mvp(rsp.mtx[rsp.active_slot], R);
+                        memcpy(R[4], R[0], sizeof(float) * 16);
+                        gfx_c3dc_replay(se->start, se->count, (const float (*)[4])R);
+                        gfx_c3dc_dyn_begin();
+                        s_kRec = -1;
+                        se->norep = 0;
+                        g_d3SprRep++;
+                        g_d3SprRepTk += D3TK() - tP0;
+                        /* "sync" no avanza: el estado saltado sigue pendiente
+                         * para la próxima parte normal. */
+                        const uint64_t dt = D3TK() - tN0;
+                        g_d3KRtk[5] += dt; tIn += dt; g_d3KRtk[nk] += dt;
+                        continue;
+                    }
+                    {   /* diagnóstico: comparar con lo último visto en este sprite */
+                        if (s_d3SDiag == NULL) s_d3SDiag = calloc(D3_SDIAG, sizeof(*s_d3SDiag));
+                        if (s_d3SDiag != NULL) {
+                            uint32_t did = (e->id * 31u + (uint32_t)(sprOrd - 1)) & (D3_SDIAG - 1);
+                            int why;
+                            if (s_d3SDiag[did].id != e->id + 1u) why = 5;
+                            else if (s_d3SDiag[did].hk != s_d3SprHk) why = 0;
+                            else if (s_d3SDiag[did].dl != s_d3SprDl) why = 1;
+                            else if (s_d3SDiag[did].hs != s_d3SprHs) why = 2;
+                            else if (s_d3SDiag[did].hc != s_d3SprHc) why = 3;
+                            else why = 4;
+                            g_d3SprWhy[why]++;
+                            s_d3SDiag[did].id = e->id + 1u;
+                            s_d3SDiag[did].hk = s_d3SprHk; s_d3SDiag[did].hs = s_d3SprHs;
+                            s_d3SDiag[did].hc = s_d3SprHc; s_d3SDiag[did].dl = s_d3SprDl;
+                        }
+                    }
+                    if (se->key != sk) { memset(se, 0, sizeof(*se)); se->key = sk; }
+                    se->valid = 0;
+                    if (se->cool > 0) { se->cool--; g_d3SprCool++; se = NULL; }
+                    else if (se->norep >= 3) { se->norep = 0; se->cool = 120; g_d3SprCool++; se = NULL; }
+                    else se->norep++;
+                } else {
+                    se = NULL;
+                }
+            }
+            /* Por el camino normal, con todo el estado que la precede y con
+             * citro3d como el frontend lo cree. */
+            d3_k_flush();
+            gfx_c3dc_dyn_end();
+            const uint64_t tS0 = D3TK();
+            d3_obj_sync(sync, p, depth);
+            const uint64_t tS1 = D3TK();
+            bool sprRec = false;
+            if (se != NULL) {
+                gfx_flush();
+                if (gfx_c3dc_rec_begin()) {
+                    sprRec = true;
+                    s_d3SegRecOn = 1;
+                    s_d3SegRecFail = 0;
+                    s_d3SegRecMser = 0;
+                }
+            }
+            dkr_run_dl(p, depth, 1);
+            const uint64_t tS2 = D3TK();
+            gfx_flush();
+            if (sprRec) {
+                int st0 = 0, cn0 = 0;
+                s_d3SegRecOn = 0;
+                int okr = gfx_c3dc_rec_end(&st0, &cn0);
+                if (okr && !s_d3SegRecFail && cn0 > 0) {
+                    se->valid = 1;
+                    se->epoch = gfx_c3dc_epoch();
+                    se->start = st0;
+                    se->count = cn0;
+                    g_d3SprRec++;
+                } else {
+                    g_d3SprFail++;
+                }
+            }
+            g_d3KRtk[11] += tS1 - tS0;
+            g_d3KRtk[12] += tS2 - tS1;
+            g_d3KRn[12] += (uint32_t)(p - sync);   /* órdenes re-ejecutadas */
+            sync = p + 1;
+            s_d3ObjInHole = 0;
+            s_kRec = -1;
+            gfx_c3dc_dyn_begin();
+            {
+                const uint64_t dt = D3TK() - tN0;
+                g_d3KRtk[5] += dt; tIn += dt;
+                g_d3KRtk[nk] += dt;
+            }
+            continue;
+        }
+        if (op == (uint8_t)G_ENDDL) break;
+    }
+    s_kcCur = (int)(end - cmd);
+    if (useKC) {
+        while (kcLi < kc->nLot) {
+            const D3KCLot *L = &kc->lot[kcLi++];
+            float R[8][4];
+            d3_compose_mvp((const float (*)[4])s_kcMatV[L->va], R);
+            if (L->vb == 0xFFFFu) memcpy(R[4], R[0], sizeof(float) * 16);
+            else d3_compose_mvp((const float (*)[4])s_kcMatV[L->vb], &R[4]);
+            gfx_c3dc_dyn_draw(L->rec, kc->buf + (size_t)L->off * 8, (size_t)L->n,
+                              (const float (*)[4])R);
+        }
+        if (kcV != kc->nV) { g_d3KCBad++; g_d3KCWhy[8]++; kc->valid = 0; }
+    }
+    d3_k_flush();
+    s_kcBuilding = 0;
+    if (kc != NULL && !useKC) {
+        /* Guardar lo empaquetado en esta imagen. */
+        int srcLen = -1;
+        if (s_kcBad) { /* motivo ya contado */ }
+        else if (g_d3KLost != kcLost0) g_d3KCWhy[4]++;
+        else if (s_kcNLot <= 0) g_d3KCWhy[6]++;
+        else if (s_kcNV > KC_MAXV) g_d3KCWhy[7]++;
+        else {
+            srcLen = d3_kc_walk(cmd, end, e, 0, s_kcSrc, KC_SRC);
+            if (srcLen <= 0) g_d3KCWhy[5]++;
+        }
+        kc->valid = 0;
+        if (srcLen > 0) {
+            D3KCLot *nl = (D3KCLot *)realloc(kc->lot, sizeof(D3KCLot) * (size_t)s_kcNLot);
+            if (nl != NULL) kc->lot = nl;
+            int16_t *nb = (int16_t *)realloc(kc->buf, (size_t)s_kcBufV * 16u);
+            if (nb != NULL) kc->buf = nb;
+            uint8_t *ns = (uint8_t *)realloc(kc->src, (size_t)srcLen);
+            if (ns != NULL) kc->src = ns;
+            if (nl != NULL && nb != NULL && ns != NULL) {
+                memcpy(kc->lot, s_kcLot, sizeof(D3KCLot) * (size_t)s_kcNLot);
+                memcpy(kc->buf, s_kcBuf, (size_t)s_kcBufV * 16u);
+                memcpy(kc->src, s_kcSrc, (size_t)srcLen);
+                kc->nLot = s_kcNLot;
+                kc->bufV = s_kcBufV;
+                kc->srcLen = srcLen;
+                kc->nV = s_kcNV;
+                kc->eid = e->id;
+                kc->ekey = e->key;
+                kc->estart = (uint32_t)e->start;
+                kc->epoch = gfx_c3dc_epoch();
+                kc->valid = 1;
+                g_d3KCBuild++;
+            } else {
+                g_d3KCWhy[9]++;
+            }
+        } else {
+            g_d3KCBad++;
+        }
+    }
+    gfx_c3dc_dyn_end();
+    if (g_d3Fine && vOrd > 0 && vAllSame) g_d3KVtxKartSame++;
+    {
+        const uint64_t tot = D3TK() - tR0;
+        g_d3KRtk[0] += tot;
+        if (tot > tIn) g_d3KRtk[8] += tot - tIn;
+    }
+    s_d3ObjRepOn = 0;
+    s_d3ObjInHole = 0;
+    if (trin != e->mapLen) g_d3KLost++;
+    return end;
+}
+
+/* 15/12: huella de los colores de los vértices cargados por la lista de un
+ * objeto (solo su nivel, sin sublistas). 0 si no se pudo leer. */
+static uint64_t d3_obj_colhash(Gfx *from, Gfx *to) {
+    uint64_t h = 1469598103934665603ull;
+    for (Gfx *p = from; p < to; p++) {
+        if ((uint8_t)C0(p, 24, 8) != (uint8_t)G_VTX) continue;
+        uint8_t pv = (uint8_t)C0(p, 16, 8);
+        int n = ((pv >> 3) & 0x1f) + 1;
+        const Vertex *v = (const Vertex *)dkr_resolve(p->words.w1);
+        if (v == NULL) return 0;
+        size_t room = dkr_arena_room(v);
+        if (room != (size_t)-1 && room < (size_t)n * sizeof(Vertex)) return 0;
+        for (int i = 0; i < n; i++)
+            h = d3_fnv32(h, (uint32_t)v[i].r | ((uint32_t)v[i].g << 8) |
+                            ((uint32_t)v[i].b << 16) | ((uint32_t)v[i].a << 24));
+    }
+    return h;
+}
+static Gfx *d3_obj_begin(Gfx *cmd, int depth) {
+    gfx_flush();
+    s_d3Obj = 0;
+    s_d3ObjRecOn = 0;
+    if (!g_d3ObjMark && !g_d3ObjCompile) return cmd;
+    const uint64_t tH0 = D3TK();
+    const int kind = (((uint32_t)cmd->words.w1 & 0x00020000u) != 0u) ? 1 : 2;
+    const uint32_t id = (uint32_t)cmd->words.w1 & 0xFFFFu;
+    uint64_t h = 1469598103934665603ull;
+    uint64_t h2 = 1469598103934665603ull;
+    Gfx *p = cmd + 1;
+    uint32_t ncmd = 0;
+    bool found = false;
+    for (int k = 0; k < 8192; k++, p++) {
+        if (!dkr_room_for(p, sizeof(Gfx)) || !dkr_dl_command_aligned(p)) break;
+        uint8_t op = (uint8_t)C0(p, 24, 8);
+        if (op == (uint8_t)G_ENDDL) break;
+        if (op == (uint8_t)G_NOOP && (uint32_t)p->words.w1 == 0x3D610000u) { found = true; break; }
+        ncmd++;
+        /* G_VTX lleva en w0 dos bits de la dirección de los vértices
+         * ((v & 6), gSPVertexDKR): el búfer animado se alterna entre
+         * imágenes y la huella cambiaba sin que cambie el dibujo. Fuera. */
+        const uint32_t w0k = (op == (uint8_t)G_VTX) ? (p->words.w0 & ~(6u << 16)) : p->words.w0;
+        h = d3_fnv32(h, w0k);
+        if (op != (uint8_t)G_VTX && op != (uint8_t)G_MTX) h = d3_fnv32(h, p->words.w1);
+        h2 = d3_fnv32(h2, w0k);
+        if (op != (uint8_t)G_VTX && op != (uint8_t)G_MTX && op != (uint8_t)G_MOVEWORD &&
+            op != (uint8_t)G_DL)
+            h2 = d3_fnv32(h2, p->words.w1);
+    }
+    Gfx *endp = found ? p : NULL;
+    if (kind == 1 && found) {
+        if (s_d3KDiag == NULL) s_d3KDiag = calloc(D3_KDIAG, sizeof(*s_d3KDiag));
+        if (s_d3KDiag != NULL) {
+            int slot = -1;
+            for (int k = 0; k < D3_KDIAG; k++) if (s_d3KDiag[k].id == id + 1u) { slot = k; break; }
+            if (slot < 0) { slot = s_d3KDiagNext; s_d3KDiagNext = (s_d3KDiagNext + 1) % D3_KDIAG; s_d3KDiag[slot].n = 0; }
+            uint32_t n = ncmd < D3_KDIAG_CMDS ? ncmd : D3_KDIAG_CMDS;
+            Gfx *q = cmd + 1;
+            if (s_d3KDiag[slot].id == id + 1u && s_d3KDiag[slot].n != n) g_d3ObjDiffLen++;
+            for (uint32_t k = 0; k < n; k++, q++) {
+                uint8_t op = (uint8_t)C0(q, 24, 8);
+                uint32_t w0 = (op == (uint8_t)G_VTX) ? (q->words.w0 & ~(6u << 16)) : q->words.w0;
+                uint32_t w1 = (op == (uint8_t)G_VTX || op == (uint8_t)G_MTX) ? 0u : q->words.w1;
+                if (s_d3KDiag[slot].id == id + 1u && s_d3KDiag[slot].n == n &&
+                    (s_d3KDiag[slot].w[k][0] != w0 || s_d3KDiag[slot].w[k][1] != w1))
+                    g_d3ObjDiffOp[op]++;
+                s_d3KDiag[slot].w[k][0] = w0;
+                s_d3KDiag[slot].w[k][1] = w1;
+            }
+            s_d3KDiag[slot].id = id + 1u;
+            s_d3KDiag[slot].n = n;
+        }
+    }
+    s_d3Obj = kind;
+    s_d3ObjKindNow = kind;
+    s_d3ObjBhvNow = (int)(cmd->words.w0 & 0xFFu);   /* objects.c pone el behaviorId en w0 */
+    s_d3ObjRepNow = 0;
+    s_d3ObjT0 = svcGetSystemTick();
+    if (kind == 1) g_d3KRtk[6] += s_d3ObjT0 - tH0;
+    g_d3ObjN[kind - 1]++;
+    g_d3ObjCmds[kind - 1] += ncmd;
+    if (!found) return cmd;
+    {
+        uint32_t slot = (id ^ (id >> 10)) & 1023u;
+        if (s_d3ObjKeys[slot].id == id + 1u && s_d3ObjKeys[slot].key == h) g_d3ObjSame[kind - 1]++;
+        s_d3ObjKeys[slot].id = id + 1u;
+        s_d3ObjKeys[slot].key = h;
+    }
+    /* ---- A2.2: karts compilados (14/12: y otros objetos, g_d3ObjCompile2) ---- */
+    /* 14/12: solo con la vista normal a pantalla completa. En las vistas
+     * enmarcadas (fin de carrera, vista previa) los objetos repetidos salían
+     * "volando" (2DS): ahí se dibujan como antes. */
+    if (rdp.view.viewport.width * 10 < (int32_t)gfx_current_dimensions.width * 9 ||
+        rdp.view.viewport.height * 10 < (int32_t)gfx_current_dimensions.height * 9)
+        return cmd;
+    if (!g_d3ObjCompile || (kind != 1 && !g_d3ObjCompile2) || !g_c3dGpuVtxOk || dkr_replay_pass || g_pcRemasterFX ||
+        gfx_world_fx_trace_enabled() || dkr_trace_this_frame || s_d3SegRecOn)
+        return cmd;
+    uint64_t d3h2cmd = h2, d3hs2 = 0;   /* 15/12 diagnóstico ">> omal cam" */
+    {
+        /* Solo lo heredado que NO depende del objeto anterior. Los colores
+         * prim/env, modos y escala de textura los pone cada kart en su propia
+         * lista; si se metían aquí, un kart repetido (que no ejecuta su
+         * estado) cambiaba la huella del siguiente y nunca coincidían
+         * (MEDIDO 2DS: igual=7 pero rep=3,5 desc=3). */
+        uint32_t st[4];
+        memset(st, 0, sizeof(st));
+        if (g_d3Fog) memcpy(&st[0], &rdp.fog_color, 4);   /* 14/12: igual que el escenario */
+        st[1] = g_d3Fog ? ((uint32_t)(uint16_t)rsp.fog_mul | ((uint32_t)(uint16_t)rsp.fog_offset << 16)) : 0u;
+        st[2] = (rdp.view.viewport_flip_x ? 0x200u : 0u) | ((uint32_t)rsp.draw_space << 16);
+        st[3] = (uint32_t)g_d3FarClamp | ((uint32_t)g_d3Fog << 4) | ((uint32_t)g_d3GpuVtx << 8);
+        h2 = d3_fnv(h2, st, sizeof(st));
+        if (kind != 1) {
+            /* Otros objetos: no se sabe si ponen sus propios colores y modos,
+             * así que lo heredado entra en la huella (más regrabaciones, pero
+             * nunca un color equivocado). */
+            uint32_t s2[7];
+            memcpy(&s2[0], &rdp.prim_color, 4);
+            memcpy(&s2[1], &rdp.env_color, 4);
+            s2[2] = rdp.other_mode_h;
+            s2[3] = rdp.other_mode_l;
+            s2[4] = (uint32_t)rdp.combine_mode;
+            s2[5] = (uint32_t)(rdp.combine_mode >> 32);
+            s2[6] = rsp.geometry_mode | ((uint32_t)rsp.tex_scale_s * 31u) ^ ((uint32_t)rsp.tex_scale_t << 7);
+            h2 = d3_fnv(h2, s2, sizeof(s2));
+            d3hs2 = d3_fnv(1469598103934665603ull, s2, sizeof(s2));
+        }
+    }
+    const uint32_t eid = id | ((uint32_t)kind << 16);   /* karts y otros no comparten entrada */
+    D3KEnt *e = &s_d3KEnt[(eid ^ (eid >> 8) ^ (eid >> 16) * 0x9Eu) & (D3_KENT - 1)];
+    if (e->id != eid + 1u) {
+        memset(e, 0, sizeof(*e));
+        e->id = eid + 1u;
+    }
+    if (kind == 2) {
+        if (e->lastH != 0 && e->lastH != h2) {
+            const int why = e->lastHc != d3h2cmd ? 0 : e->lastHs != d3hs2 ? 1 : 2;
+            g_d3OCam[why]++;
+            g_d3OBhvCam[s_d3ObjBhvNow & 255] = (uint8_t)(why + 1);
+        }
+        e->lastH = h2; e->lastHc = d3h2cmd; e->lastHs = d3hs2;
+    }
+    uint32_t epoch = gfx_c3dc_epoch();
+    int d3ColOk = 1;
+    if (e->valid && e->needCol && e->key == h2) {
+        const uint64_t hc = d3_obj_colhash(cmd + 1, endp);
+        d3ColOk = (hc != 0 && hc == e->colKey);
+        if (!d3ColOk) g_d3OColMiss++;
+    }
+    if (e->valid && e->key == h2 && e->epoch == epoch && s_d3KMapEpoch == epoch && d3ColOk &&
+        gfx_c3dc_ok(e->start, e->count, epoch)) {
+        g_d3KRep++;
+        if (kind == 2) { g_d3ORep++; s_d3ObjRepNow = 1; }
+        e->norep = 0;
+        return d3_obj_replay(cmd, endp, depth, e);
+    }
+    e->valid = 0;
+    if (e->cool > 0) {
+        e->cool--; g_d3KCool++;
+        if (kind == 2) { g_d3OCool++; g_d3OBhvCool[s_d3ObjBhvNow & 255]++; }
+        return cmd;
+    }
+    if (e->norep >= 3) {
+        e->norep = 0; e->cool = 60; g_d3KCool++;
+        if (kind == 2) { g_d3OCool++; g_d3OBhvCool[s_d3ObjBhvNow & 255]++; g_d3OCoolIn[1]++; }
+        return cmd;
+    }
+    e->norep++;
+    if (!gfx_c3dc_rec_begin_state()) return cmd;
+    s_d3ObjRecOn = 1;
+    s_d3ObjRecFail = 0;
+    memcpy(s_d3ObjWhy0, g_d3KWhy, sizeof(s_d3ObjWhy0));
+    s_d3ObjRecNeedCol = 0;
+    s_d3ObjRecColKey = (kind == 2 && g_d3ShadeOk) ? d3_obj_colhash(cmd + 1, endp) : 0;
+    s_d3ObjDepth = depth;
+    s_d3ObjInHole = 0;
+    s_d3ObjTrinIdx = 0;
+    s_d3ObjLotSeq = -1;
+    s_d3ObjRecEnt = e;
+    s_d3ObjRecKey = h2;
+    return cmd;
+}
+static void d3_obj_end(void) {
+    gfx_flush();
+    if (s_d3Obj) {
+        const uint64_t dt = svcGetSystemTick() - s_d3ObjT0;
+        g_d3ObjTk[s_d3Obj - 1] += dt;
+        if (s_d3Trk >= 1 && s_d3Trk <= 5) g_d3TrkObjTk[s_d3Trk - 1] += dt;
+        if (s_d3Obj == 2) {
+            g_d3OBhvTk[s_d3ObjBhvNow & 255] += dt;
+            g_d3OBhvN[s_d3ObjBhvNow & 255]++;
+            if (s_d3ObjRepNow) g_d3OBhvRep[s_d3ObjBhvNow & 255]++;
+        }
+    }
+    s_d3Obj = 0;
+    if (s_d3ObjRecOn) {
+        int start = 0, count = 0;
+        s_d3ObjRecOn = 0;
+        s_d3ObjInHole = 0;
+        int ok = gfx_c3dc_rec_end(&start, &count);
+        D3KEnt *e = s_d3ObjRecEnt;
+        uint32_t epoch = gfx_c3dc_epoch();
+        if (s_d3KMapEpoch != epoch) { s_d3KMapEpoch = epoch; s_d3KMapUsed = 0; }
+        if (ok && !s_d3ObjRecFail && e != NULL && count == s_d3ObjLotSeq + 1 && count > 0 &&
+            s_d3ObjTrinIdx <= 1024 && s_d3KMapUsed + s_d3ObjTrinIdx <= D3_KMAP) {
+            memcpy(&s_d3KMap[s_d3KMapUsed], s_d3ObjTmpMap, sizeof(uint16_t) * (size_t)s_d3ObjTrinIdx);
+            e->mapOff = s_d3KMapUsed;
+            e->mapLen = s_d3ObjTrinIdx;
+            s_d3KMapUsed += s_d3ObjTrinIdx;
+            e->key = s_d3ObjRecKey;
+            e->epoch = epoch;
+            e->start = start;
+            e->count = count;
+            e->valid = 1;
+            e->fails = 0;
+            e->needCol = (uint8_t)s_d3ObjRecNeedCol;
+            e->colKey = s_d3ObjRecColKey;
+            if (s_d3ObjRecNeedCol) {
+                g_d3OShadeRec++;
+                if (s_d3ObjRecColKey == 0) e->valid = 0;   /* colores ilegibles: no se puede comprobar */
+            }
+            g_d3KRec++;
+            if (s_d3ObjKindNow == 2) g_d3ORec++;
+        } else if (e != NULL) {
+            if (!s_d3ObjRecFail) {
+                if (!ok) g_d3KWhy[5]++;
+                else if (count != s_d3ObjLotSeq + 1 || count <= 0) {
+                    g_d3KWhy[3]++;
+                    g_d3KCntRec = count; g_d3KCntLot = s_d3ObjLotSeq + 1; g_d3KCntSeg = g_d3SegCompile;
+                }
+                else g_d3KWhy[4]++;
+            }
+            e->valid = 0;
+            g_d3KFail++;
+            if (s_d3ObjKindNow == 2) {
+                int w = 6;
+                for (int k = 0; k < 6; k++) if (g_d3KWhy[k] != s_d3ObjWhy0[k]) { w = k; break; }
+                g_d3OFail++;
+                g_d3OWhy[w]++;
+                g_d3OBhvWhy[s_d3ObjBhvNow & 255] = (uint8_t)(w + 1);
+                if (w == 3) { g_d3OCntRec = count; g_d3OCntLot = s_d3ObjLotSeq + 1; g_d3OCntBhv = s_d3ObjBhvNow; }
+                if (e->fails + 1 >= 3) g_d3OCoolIn[0]++;
+            }
+            if (++e->fails >= 3) { e->fails = 0; e->cool = 120; }
+        }
+        s_d3ObjRecEnt = NULL;
+    }
+}
+
+static void d3_seg_end(void) {
+    if (!s_d3SegRecOn) return;
+    gfx_flush();
+    s_d3SegRecOn = 0;
+    int start = 0, count = 0;
+    int ok = gfx_c3dc_rec_end(&start, &count);
+    D3Seg *e = (s_d3Seg != NULL && s_d3SegRecId < D3_SEG_MAX) ? &s_d3Seg[s_d3SegRecId] : NULL;
+    if (e == NULL) return;
+    if (!ok) g_d3SegDec[10]++;
+    else if (s_d3SegRecFail) g_d3SegDec[11]++;
+    else if (count <= 0) g_d3SegDec[12]++;
+    else g_d3SegDec[9]++;
+    if (ok && !s_d3SegRecFail && count > 0) {
+        e->valid = 1;
+        e->key = s_d3SegRecKey;
+        e->epoch = gfx_c3dc_epoch();
+        e->start = start;
+        e->count = count;
+        e->fails = 0;
+        g_d3SegRec++;
+    } else {
+        e->valid = 0;
+        g_d3SegFail++;
+        if (++e->fails >= 3) { e->fails = 0; e->cool = 120; }  /* descansa 120 veces */
+    }
+}
+#endif
+
 static void dkr_run_dl(Gfx *cmd, int depth, int limit) {
     const bool census = dkr_dl_census_enabled();
     if (cmd == NULL) {
@@ -8445,6 +10013,9 @@ static void dkr_run_dl(Gfx *cmd, int depth, int limit) {
             dkr_dl_fault("unknown display-list opcode", cmd, depth);
             return;
         }
+#if defined(__3DS__)
+        if (s_d3ObjRecOn || s_d3ObjRepOn) s_d3ObjInHole = (depth != s_d3ObjDepth);
+#endif
         switch (op) {
 
         /* ---- SP: flow control ---- */
@@ -9411,8 +10982,34 @@ static void dkr_run_dl(Gfx *cmd, int depth, int limit) {
                 }
                 dkr_begin_primitive(
                     rsp.draw_space != G_MTX_DKR_SPACE_WORLD);
+#if defined(__3DS__)
+                int d3trin = -1;
+                if (s_d3ObjRecOn && !s_d3ObjInHole) {
+                    d3trin = s_d3ObjTrinIdx++;
+                    s_d3ObjTrinLot = -1;
+                    s_d3ObjTrinCpu = 0;
+                }
+#endif
                 dkr_sp_polygon(t, num_tris, tex, uv_offset_ptr, uv_mask_u,
                                uv_mask_v);
+#if defined(__3DS__)
+                if (d3trin >= 0) {
+                    if (d3trin >= 1024) {
+                        if (!s_d3ObjRecFail) g_d3KWhy[4]++;
+                        s_d3ObjRecFail = 1;
+                    } else if (s_d3ObjTrinCpu) {
+                        /* Por la CPU (billboard, lote no directo...): al
+                         * repetir se dibuja normal. Mitad y mitad: no vale. */
+                        if (s_d3ObjTrinLot >= 0) {
+                            if (!s_d3ObjRecFail) g_d3KWhy[0]++;
+                            s_d3ObjRecFail = 1;
+                        }
+                        s_d3ObjTmpMap[d3trin] = 0xFFFEu;
+                    } else {
+                        s_d3ObjTmpMap[d3trin] = s_d3ObjTrinLot < 0 ? 0xFFFFu : (uint16_t)s_d3ObjTrinLot;
+                    }
+                }
+#endif
             }
             break;
         }
@@ -9689,6 +11286,39 @@ static void dkr_run_dl(Gfx *cmd, int depth, int limit) {
                     g_dkr3dsScreenHook((int)(cmd->words.w1 & 0xFFu));
                 }
             }
+            if (((uint32_t)cmd->words.w1 & 0xFFFF0000u) == 0x3D590000u && g_dkr3dsZoomHook != NULL) {
+                g_dkr3dsZoomHook(0x10000 | (int)(cmd->words.w1 & 0xFFFFu), 0);   /* centro X del zoom */
+            }
+            if (((uint32_t)cmd->words.w1 & 0xFFFF0000u) == 0x3D5D0000u) {
+                gfx_flush();
+                if (g_dkr3dsZoomHook != NULL) {
+                    g_dkr3dsZoomHook((int)((cmd->words.w1 >> 8) & 0xFFu), (int)(cmd->words.w1 & 0xFFu));
+                }
+            }
+            if (((uint32_t)cmd->words.w1 & 0xFFFD0000u) == 0x3D600000u) {
+                cmd = d3_obj_begin(cmd, depth);   /* puede saltar al fin (kart repetido) */
+                if ((uint32_t)cmd->words.w1 == 0x3D610000u) d3_obj_end();
+            } else if ((uint32_t)cmd->words.w1 == 0x3D610000u) {
+                d3_obj_end();
+            }
+            if (((uint32_t)cmd->words.w1 & 0xFFFF0000u) == 0x3D5E0000u) {
+                /* Escenario compilado: puede saltar hasta la marca de fin. */
+                cmd = d3_seg_begin(cmd, depth);
+            } else if ((uint32_t)cmd->words.w1 == 0x3D5F0000u) {
+                d3_seg_end();
+            }
+            if (((uint32_t)cmd->words.w1 & 0xFFFFFF00u) == 0x3D5C0000u) {
+                /* Medidor "pista": se vacía lo pendiente para que su envío
+                 * cuente en el tramo correcto. */
+                gfx_flush();
+                {
+                    uint64_t now = svcGetSystemTick();
+                    if (s_d3Trk >= 1 && s_d3Trk <= 5) g_d3TrkTk[s_d3Trk - 1] += now - s_d3TrkT0;
+                    s_d3Trk = (int)(cmd->words.w1 & 0xFFu);
+                    if (s_d3Trk > 5) s_d3Trk = 0;
+                    s_d3TrkT0 = now;
+                }
+            }
 #endif
             break;
 
@@ -9898,6 +11528,8 @@ void gfx_reset_renderer_caches(void) {
      * them without touching simulation state.
      */
     memset(tex_cache, 0, sizeof(tex_cache));
+    memset(tex_span_lo, 0, sizeof(tex_span_lo));
+    memset(tex_span_hi, 0, sizeof(tex_span_hi));
     tex_cache_next = 0;
     gfx_dkr_texture_ids_created = 0;
     gfx_dkr_texture_ids_deleted = 0;

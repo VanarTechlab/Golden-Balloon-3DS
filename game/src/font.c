@@ -421,6 +421,12 @@ UNUSED void draw_text_plain_unused(Gfx **displayList, char *text, AlignmentFlags
  * Builds the background settings, then renders the given text at a given position.
  * Official Name: fontPrintWindowXY?
  */
+#ifdef __3DS__
+extern unsigned g_p3dsCntSky, g_p3dsCntGlyph, g_p3dsCntShadow;  /* 19/12: piezas por tipo (fps.txt) */
+#define P3DS_CNT(v) ((v)++)
+#else
+#define P3DS_CNT(v) ((void)0)
+#endif
 void draw_text(Gfx **displayList, s32 xpos, s32 ypos, char *text, AlignmentFlags alignmentFlags) {
     DialogueBoxBackground *temp = &gDialogueBoxBackground[0];
     temp->xpos = (xpos == POS_CENTRED) ? temp->width >> 1 : xpos;
@@ -589,6 +595,7 @@ void render_text_string(Gfx **dList, DialogueBoxBackground *box, char *text, Ali
                     textureT += -textureUly * 8;
                     textureUly = 0;
                 }
+                P3DS_CNT(g_p3dsCntGlyph);
                 gSPTextureRectangle((*dList)++, textureUlx, textureUly, textureLrx, newTempY, 0, textureS, textureT,
                                     1 << 10, 1 << 10);
                 if (lastTextureIndex) {} // Fakematch
@@ -762,6 +769,7 @@ void render_text_string(Gfx **dList, DialogueBoxBackground *box, char *text, Ali
                         uly = 0;
                     }
                     func_800C7804_C8404(someIndexForJpChar);
+                    P3DS_CNT(g_p3dsCntGlyph);
                     gSPTextureRectangle((*dList)++, ulx, uly, lrx, lry, 0, textureS, textureT, 1 << 10, 1 << 10);
                 }
             }

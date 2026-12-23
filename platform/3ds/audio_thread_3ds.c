@@ -190,6 +190,17 @@ int p3ds_audthr_start(void (*quantum)(void)) {
 }
 
 int p3ds_audthr_active(void) { return s_active; }
+/* 19/12: para fps.txt (núcleo 1 bajado por la red). */
+int p3ds_audthr_netlow(void) { return s_netLow; }
+/* 19/12 vigía (imagen pegada): estado de los candados del sonido. */
+#include <stdio.h>
+void p3ds_audthr_state(char *out, int n) {
+    snprintf(out, (size_t)n,
+             "sonido: hilo=%d pendientes=%d candadoJuego{lock=%ld duenio=%08lX veces=%lu} candadoSintesis=%ld actual=%08lX hiloSonido=%08lX",
+             s_active, (int)s_pending, (long)s_intLock.lock, (unsigned long)s_intLock.thread_tag,
+             (unsigned long)s_intLock.counter, (long)s_synthLock,
+             (unsigned long)(uintptr_t)threadGetCurrent(), (unsigned long)(uintptr_t)s_thread);
+}
 
 /* RSP diferido: solo en el hilo de sonido, en modo 2, y si el candado del
  * juego lo tiene este hilo una sola vez (el de audthr_drain_locked). */

@@ -723,6 +723,12 @@ void bgdraw_texture_init(TextureHeader *tex1, TextureHeader *tex2, u32 shiftX) {
  * Seems to render the background screen after a race finishes while you're at the menu deciding what to do next.
  * Official Name: rcpMosaicClear
  */
+#ifdef __3DS__
+extern unsigned g_p3dsCntSky, g_p3dsCntGlyph, g_p3dsCntShadow;  /* 19/12: piezas por tipo (fps.txt) */
+#define P3DS_CNT(v) ((v)++)
+#else
+#define P3DS_CNT(v) ((void)0)
+#endif
 void bgdraw_texture(Gfx **dList) {
     s32 widthAndHeight;
     // The following variables use the (30.2) fixed-point format
@@ -751,10 +757,10 @@ void bgdraw_texture(Gfx **dList) {
         for (xOffset = 0, uly = 0; uly < videoHeight; uly += texHeight) {
             for (ulx = -xOffset; ulx < videoWidth; ulx += texWidth) {
                 if (ulx < 0) {
-                    gSPTextureRectangle((*dList)++, 0, uly, ulx + texWidth, uly + texHeight, G_TX_RENDERTILE,
+                    P3DS_CNT(g_p3dsCntSky); gSPTextureRectangle((*dList)++, 0, uly, ulx + texWidth, uly + texHeight, G_TX_RENDERTILE,
                                         -(ulx * 8), 0, 1024, 1024);
                 } else {
-                    gSPTextureRectangle((*dList)++, ulx, uly, ulx + texWidth, uly + texHeight, G_TX_RENDERTILE, 0, 0,
+                    P3DS_CNT(g_p3dsCntSky); gSPTextureRectangle((*dList)++, ulx, uly, ulx + texWidth, uly + texHeight, G_TX_RENDERTILE, 0, 0,
                                         1024, 1024);
                 }
             }
@@ -773,10 +779,10 @@ void bgdraw_texture(Gfx **dList) {
         for (xOffset = 0; uly < videoHeight; uly += sumTextureHeights) {
             for (ulx = -xOffset; ulx < videoWidth; ulx += texWidth) {
                 if (ulx < 0) {
-                    gSPTextureRectangle((*dList)++, 0, uly, ulx + texWidth, uly + texHeight, G_TX_RENDERTILE,
+                    P3DS_CNT(g_p3dsCntSky); gSPTextureRectangle((*dList)++, 0, uly, ulx + texWidth, uly + texHeight, G_TX_RENDERTILE,
                                         -(ulx * 8), 0, 1024, 1024);
                 } else {
-                    gSPTextureRectangle((*dList)++, ulx, uly, ulx + texWidth, uly + texHeight, G_TX_RENDERTILE, 0, 0,
+                    P3DS_CNT(g_p3dsCntSky); gSPTextureRectangle((*dList)++, ulx, uly, ulx + texWidth, uly + texHeight, G_TX_RENDERTILE, 0, 0,
                                         1024, 1024);
                 }
             }
@@ -786,18 +792,25 @@ void bgdraw_texture(Gfx **dList) {
         gDkrDmaDisplayList((*dList)++, OS_K0_TOKEN_TO_PHYSICAL(gTexBGTex2->cmd),
                            gTexBGTex2->numberOfCommands);
         // Width and height are mistakenly multiplied by 4 again, but it doesn't cause any issues
+#ifndef NATIVE_PORT
         videoWidth <<= 2;
         videoHeight <<= 2;
+#endif
+        /* 19/12 (port): en la N64 esto no costaba nada (lo que queda fuera de la
+         * pantalla se recorta), pero aquí la segunda franja del cielo cubría un
+         * área 16 veces la pantalla y cada trozo fuera de ella era una llamada de
+         * dibujo más. MEDIDO en la 2DS (pantallas online): ~500-900 trozos de
+         * cielo por imagen. Sin la segunda multiplicación se ve igual. */
 
         uly = texHeight;
         texHeight = gTexBGTex2->height << 2;
         for (xOffset = 0; uly < videoHeight; uly += sumTextureHeights) {
             for (ulx = -xOffset; ulx < videoWidth; ulx += texWidth) {
                 if (ulx < 0) {
-                    gSPTextureRectangle((*dList)++, 0, uly, ulx + texWidth, uly + texHeight, G_TX_RENDERTILE,
+                    P3DS_CNT(g_p3dsCntSky); gSPTextureRectangle((*dList)++, 0, uly, ulx + texWidth, uly + texHeight, G_TX_RENDERTILE,
                                         -(ulx * 8), 0, 1024, 1024);
                 } else {
-                    gSPTextureRectangle((*dList)++, ulx, uly, ulx + texWidth, uly + texHeight, G_TX_RENDERTILE, 0, 0,
+                    P3DS_CNT(g_p3dsCntSky); gSPTextureRectangle((*dList)++, ulx, uly, ulx + texWidth, uly + texHeight, G_TX_RENDERTILE, 0, 0,
                                         1024, 1024);
                 }
             }

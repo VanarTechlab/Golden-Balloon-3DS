@@ -34,16 +34,43 @@
 #define MDKR_ROLLBACK_LAB_SLOTS MDKR_ROLLBACK_SNAPSHOT_SLOTS
 
 #if defined(__3DS__)
+#include <malloc.h>
 /* 08/12: bloque libre más grande (para saber cuánta memoria queda/falta). */
 static void rollback_3ds_log_free(void) {
     size_t lo = 0, hi = (size_t)64u << 20;
     while (hi - lo > 65536u) {
         size_t mid = lo + (hi - lo) / 2u;
-        void *t = malloc(mid);
+        /* 15/12: volatile. Sin esto el compilador quitaba el par malloc/free
+         * y daba siempre ~64 MB (la medida no servía). */
+        void *volatile t = malloc(mid);
         if (t != NULL) { free(t); lo = mid; } else hi = mid;
     }
-    fprintf(stderr, "[ROLLBACK] 3DS: bloque libre mayor ~%u KB\n",
-            (unsigned)(lo / 1024u));
+    {
+        /* 15/12: además, cuánto hay reservado/libre en total (para ver si la
+         * memoria se pierde de una partida a otra). */
+        extern unsigned int linearSpaceFree(void);
+        struct mallinfo mi = mallinfo();
+        fprintf(stderr, "[ROLLBACK] 3DS: bloque libre mayor ~%u KB | heap usado %u KB, "
+                "libre dentro %u KB, arena %u KB | linear libre %u KB\n",
+                (unsigned)(lo / 1024u), (unsigned)(mi.uordblks / 1024u),
+                (unsigned)(mi.fordblks / 1024u), (unsigned)(mi.arena / 1024u),
+                (unsigned)(linearSpaceFree() / 1024u));
+    }
+}
+/* 15/12: los dos búferes de comparación (~390 KB c/u) se guardan entre
+ * carreras y partidas (como el anillo, rollback_ring.c). */
+static uint8_t *sKeepBuf[2];
+static size_t sKeepBytes[2];
+static uint8_t *rollback_3ds_keep_buf(int i, size_t bytes) {
+    if (sKeepBuf[i] == NULL || sKeepBytes[i] < bytes) {
+        free(sKeepBuf[i]);
+        sKeepBuf[i] = (uint8_t *)malloc(bytes);
+        sKeepBytes[i] = sKeepBuf[i] != NULL ? bytes : 0u;
+    }
+    return sKeepBuf[i];
+}
+static void rollback_3ds_drop_buf(uint8_t *p) {
+    if (p != NULL && p != sKeepBuf[0] && p != sKeepBuf[1]) free(p);
 }
 #else
 static void rollback_3ds_log_free(void) { }
@@ -676,10 +703,37 @@ void mdkr_rollback_game_runtime_level_end(void) {
         mdkr_rollback_ring_destroy(&sRollbackGameRuntime.ring);
     }
     mdkr_object_assets_unpin_rollback();
+#if defined(__3DS__)
+    rollback_3ds_drop_buf(sRollbackGameRuntime.baseline_snapshot);
+    rollback_3ds_drop_buf(sRollbackGameRuntime.replayed_snapshot);
+#else
     free(sRollbackGameRuntime.baseline_snapshot);
     free(sRollbackGameRuntime.replayed_snapshot);
+#endif
     sRollbackGameRuntime = (MdkrRollbackGameRuntime){0};
 }
+
+#if defined(__3DS__)
+/* 19/12: al salir del online (p3ds_net_shutdown) se sueltan el anillo y los
+ * dos búferes de comparación guardados (~3,8 MB en total). Antes quedaban
+ * reservados para siempre y la carrera sin red siguiente se quedaba sin
+ * memoria en la 2DS (pantalla casi negra, 5 fps en Walrus Cove, MEDIDO).
+ * No hace nada si el rollback sigue en uso. */
+void mdkr_rollback_game_runtime_release_3ds(void) {
+    extern void mdkr_rollback_ring_release_cache_3ds(void);
+    if (sRollbackGameRuntime.active || sRollbackGameRuntime.ring.storage != NULL ||
+        sRollbackGameRuntime.baseline_snapshot != NULL ||
+        sRollbackGameRuntime.replayed_snapshot != NULL) {
+        fprintf(stderr, "[ROLLBACK] 3DS: memoria NO soltada (rollback en uso)\n");
+        return;
+    }
+    free(sKeepBuf[0]); sKeepBuf[0] = NULL; sKeepBytes[0] = 0u;
+    free(sKeepBuf[1]); sKeepBuf[1] = NULL; sKeepBytes[1] = 0u;
+    mdkr_rollback_ring_release_cache_3ds();
+    fprintf(stderr, "[ROLLBACK] 3DS: memoria del online soltada\n");
+    rollback_3ds_log_free();
+}
+#endif
 
 bool mdkr_rollback_game_runtime_level_ready(void) {
     const bool laboratory_requested = port_env_bool(
@@ -806,10 +860,17 @@ bool mdkr_rollback_game_runtime_level_ready(void) {
             &sRollbackGameRuntime.ring, rollback_clock_now, NULL);
     }
     if (failure_stage == NULL && (resim_once || network_input)) {
+#if defined(__3DS__)
+        sRollbackGameRuntime.baseline_snapshot =
+            rollback_3ds_keep_buf(0, sRollbackGameRuntime.ring.snapshot_bytes);
+        sRollbackGameRuntime.replayed_snapshot =
+            rollback_3ds_keep_buf(1, sRollbackGameRuntime.ring.snapshot_bytes);
+#else
         sRollbackGameRuntime.baseline_snapshot =
             (uint8_t *)malloc(sRollbackGameRuntime.ring.snapshot_bytes);
         sRollbackGameRuntime.replayed_snapshot =
             (uint8_t *)malloc(sRollbackGameRuntime.ring.snapshot_bytes);
+#endif
         if (sRollbackGameRuntime.baseline_snapshot == NULL ||
             sRollbackGameRuntime.replayed_snapshot == NULL) {
             failure_stage = "replay-comparison-buffers";

@@ -1158,15 +1158,7 @@ void init_track(u32 geometry, u32 skybox, s32 numberOfPlayers, Vehicle vehicle, 
         D_8011B0F8 = TRUE;
     }
 
-#ifdef __3DS__
-    extern unsigned long long svcGetSystemTick(void);
-    extern void p3ds_tirones_log(const char *fmt, ...);
-    unsigned long long itA = svcGetSystemTick(), itB, itC, itD, itE;
-#endif
     generate_track(geometry);
-#ifdef __3DS__
-    itB = svcGetSystemTick();
-#endif
 
     gWaveBlockCount = 0;
 
@@ -1195,19 +1187,10 @@ void init_track(u32 geometry, u32 skybox, s32 numberOfPlayers, Vehicle vehicle, 
     gTrackTexAnimOffset = 0;
     gTrackTexAnimFlags = RENDER_TEX_ANIM;
     path_enable();
-#ifdef __3DS__
-    itC = svcGetSystemTick();
-#endif
     track_spawn_objects(arg6, 0);
     track_spawn_objects(collectables, 1);
-#ifdef __3DS__
-    itD = svcGetSystemTick();
-#endif
     gScenePlayerViewports = numberOfPlayers;
     track_setup_racers(vehicle, entranceId, numberOfPlayers);
-#ifdef __3DS__
-    itE = svcGetSystemTick();
-#endif
     racerfx_alloc(72, 64);
 
     if (geometry == 0 && entranceId == 0) {
@@ -1243,12 +1226,6 @@ void init_track(u32 geometry, u32 skybox, s32 numberOfPlayers, Vehicle vehicle, 
         gVoidColourB = gCurrentLevelHeader2->voidColour.blue;
         void_init(numberOfPlayers + 1);
     }
-#ifdef __3DS__
-    p3ds_tirones_log("      pista: geometria=%.0f olas/cielo=%.0f objetos=%.0f corredores=%.0f sombras/fin=%.0f ms",
-                     (double)(itB - itA) / 268111.856, (double)(itC - itB) / 268111.856,
-                     (double)(itD - itC) / 268111.856, (double)(itE - itD) / 268111.856,
-                     (double)(svcGetSystemTick() - itE) / 268111.856);
-#endif
 }
 
 /**
@@ -1481,8 +1458,19 @@ void render_scene(Gfx **dList, Mtx **mtx, Vertex **vtx, Triangle **tris, s32 upd
         }
         lensflare_override(cam_get_active_camera());
         lensflare_render(&gTrackDL, &gTrackMtxPtr, &gTrackVtxPtr, cam_get_active_camera());
+#if defined(__3DS__) && (P3DS_LOGS || P3DS_FPS)
+        {   /* 14/12 medidor ">> esc": marcador (HUD) */
+            extern unsigned long long svcGetSystemTick(void);
+            extern unsigned long long g_p3dsRHudTk;
+            const unsigned long long t0 = svcGetSystemTick();
+            hud_render_player(&gTrackDL, &gTrackMtxPtr, &gTrackVtxPtr, get_racer_object_by_port(gSceneCurrentPlayerID),
+                              updateRate);
+            g_p3dsRHudTk += svcGetSystemTick() - t0;
+        }
+#else
         hud_render_player(&gTrackDL, &gTrackMtxPtr, &gTrackVtxPtr, get_racer_object_by_port(gSceneCurrentPlayerID),
                           updateRate);
+#endif
 #ifdef NATIVE_PORT
         if (endpointMappedViews) {
             cam_output_view_end();
@@ -3266,7 +3254,17 @@ void initialise_player_viewport_vars(s32 updateRate) {
      * field.) Render was stamping a byte of the level header per viewport. */
     level_header()->unk3 = 1;
 #endif
+#if defined(__3DS__) && (P3DS_LOGS || P3DS_FPS)
+    {   /* 14/12 medidor ">> esc": pista + objetos (armar la lista) */
+        extern unsigned long long svcGetSystemTick(void);
+        extern unsigned long long g_p3dsRLvlTk;
+        const unsigned long long t0 = svcGetSystemTick();
+        render_level_geometry_and_objects();
+        g_p3dsRLvlTk += svcGetSystemTick() - t0;
+    }
+#else
     render_level_geometry_and_objects();
+#endif
 }
 
 /**
@@ -4159,6 +4157,27 @@ static s32 scene_wide_draw_route(Object *obj, MdkrViewportRoutePass pass,
         /* Outside even the widened radius, or outside the frustum. A routed
          * object cannot reach here: the widened radius contains the authored
          * one and the frustum test is the same one the tick applied. */
+#ifdef __3DS__
+        /* 15/12: en 3DS la escala es MENOR que 1 (distancia reducida de la
+         * Old) y un objeto que el juego sí admite puede quedar fuera del
+         * radio reducido. Antes seguía dibujándose entero: se desvanecía en
+         * la franja 80-100 % y reaparecía más lejos (parpadeo, MEDIDO por
+         * el usuario: con distancia 0 no pasa) y no se ahorraba nada.
+         * Ahora no se dibuja. Nunca karts ni fantasmas. */
+        {
+            extern unsigned g_p3dsDistCulled;
+            /* 15/12 01:00: también en la New (el parpadeo pasaba en las dos). */
+            /* 15/12: en red también, salvo g_p3dsNetLight = 0. La
+             * desincronización de entonces era el azar del dibujo (HUD/
+             * sprites), ya separado en red (math_util_native.c). */
+            extern int g_p3dsNetMatch, g_p3dsNetLight;
+            if ((!g_p3dsNetMatch || g_p3dsNetLight) && mdkr_enh_draw_distance_scale() < 1.0f && routeAdmitted &&
+                obj->behaviorId != BHV_RACER && obj->behaviorId != BHV_TIMETRIAL_GHOST) {
+                routeAdmitted = FALSE;
+                g_p3dsDistCulled++;
+            }
+        }
+#endif
         goto tally;
     }
     if (routeAdmitted) {
@@ -4258,6 +4277,13 @@ static s32 d3_segment_too_far(s32 segmentIndex) {
 }
 #endif
 
+#ifdef __3DS__
+/* 15/12: sombra solo si el objeto no está fuera de la vista (objects.c). */
+extern int p3ds_obj_offscreen(Object *obj);
+#define P3DS_SHADOW_RENDER(o) do { if (!p3ds_obj_offscreen(o)) shadow_render((o), (o)->shadow); } while (0)
+#else
+#define P3DS_SHADOW_RENDER(o) shadow_render((o), (o)->shadow)
+#endif
 void render_level_geometry_and_objects(void) {
     s32 objCount;
     s32 numberOfSegments;
@@ -4327,6 +4353,11 @@ void render_level_geometry_and_objects(void) {
     }
 #endif
 
+#ifdef __3DS__
+    /* Medidor "pista" (14/12): marca en la lista dónde empieza y acaba el
+     * escenario (1 = opaco, 2 = transparente, 0 = fin). gfx_pc_dkr.c. */
+    gDPNoOpTag(gTrackDL++, 0x3D5C0001u);
+#endif
     if (gDrawLevelSegments) {
         for (i = 0; i < numberOfSegments; i++) {
 #ifdef __3DS__
@@ -4341,6 +4372,11 @@ void render_level_geometry_and_objects(void) {
             objectsVisible[segmentIds[i] + 1] = TRUE;
         }
     }
+#ifdef __3DS__
+    /* 15/12 medidor ">> run": 5 = bucle de objetos opacos (sombras, efecto
+     * de agua y objetos; el tiempo de los objetos marcados se resta). */
+    gDPNoOpTag(gTrackDL++, 0x3D5C0005u);
+#endif
 
     if (gCurrentLevelModel->numberOfSegments < 2) {
         objectsVisible[1] = TRUE;
@@ -4424,7 +4460,7 @@ void render_level_geometry_and_objects(void) {
 #else
             } else if (obj->shadow != NULL) {
 #endif
-                shadow_render(obj, obj->shadow);
+                P3DS_SHADOW_RENDER(obj);
             }
             render_object(&gTrackDL, &gTrackMtxPtr, &gTrackVtxPtr, obj);
 #ifdef NATIVE_PORT
@@ -4493,7 +4529,7 @@ void render_level_geometry_and_objects(void) {
 #else
             } else if (obj->shadow != NULL) {
 #endif
-                shadow_render(obj, obj->shadow);
+                P3DS_SHADOW_RENDER(obj);
             }
             render_object(&gTrackDL, &gTrackMtxPtr, &gTrackVtxPtr, obj);
 #ifdef NATIVE_PORT
@@ -4510,6 +4546,9 @@ void render_level_geometry_and_objects(void) {
         }
     }
 
+#ifdef __3DS__
+    gDPNoOpTag(gTrackDL++, 0x3D5C0002u);
+#endif
     if (gDrawLevelSegments) {
         for (i = numberOfSegments - 1; i >= 0; i--) {
 #ifdef __3DS__
@@ -4520,10 +4559,18 @@ void render_level_geometry_and_objects(void) {
             render_level_segment(segmentIds[i], TRUE); // Render transparent segments
         }
     }
+#ifdef __3DS__
+    /* 15/12 medidor ">> run": 3 = olas (agua con olas), 4 = partículas y
+     * objetos transparentes hasta el final de esta función. */
+    gDPNoOpTag(gTrackDL++, 0x3D5C0003u);
+#endif
 
     if (gWaveBlockCount != 0) {
         waves_render(&gTrackDL, &gTrackMtxPtr, get_current_viewport());
     }
+#ifdef __3DS__
+    gDPNoOpTag(gTrackDL++, 0x3D5C0004u);
+#endif
 
     rendermode_reset(&gTrackDL);
     material_set_no_tex_offset(&gTrackDL, NULL, RENDER_FOG_ACTIVE | RENDER_Z_COMPARE);
@@ -4586,7 +4633,7 @@ void render_level_geometry_and_objects(void) {
 #else
                 } else if (obj->shadow != NULL) {
 #endif
-                    shadow_render(obj, obj->shadow);
+                    P3DS_SHADOW_RENDER(obj);
                 }
                 render_object(&gTrackDL, &gTrackMtxPtr, &gTrackVtxPtr, obj);
 #ifdef NATIVE_PORT
@@ -4622,6 +4669,9 @@ void render_level_geometry_and_objects(void) {
         gVoidData != NULL && func_80027568()) {
         void_check(segmentIds, numberOfSegments, get_current_viewport());
     }
+#ifdef __3DS__
+    gDPNoOpTag(gTrackDL++, 0x3D5C0000u);   /* 15/12: fin de las zonas de ">> run" */
+#endif
     gAntiAliasing = FALSE;
 #ifndef NATIVE_PORT
 #undef CHECK_DRAW_RANGE_RENDER
@@ -4681,6 +4731,23 @@ void render_level_segment(s32 segmentId, s32 nonOpaque) {
 #endif
     segment = &DKR_PTR(LevelModelSegment, gCurrentLevelModel->segments)[segmentId];
     sp78 = (nonOpaque && gWaveBlockCount) ? waves_block_hq(segment) : 0;
+#ifdef __3DS__
+    /* Escenario compilado (gfx_pc_dkr.c, g_d3SegCompile): el trozo opaco va
+     * entre marcas y empieza con un rendermode_reset, así no depende del
+     * material que dejó el trozo anterior y se puede repetir grabado. */
+    extern int g_d3SegCompile;
+    extern void rendermode_force_next_3ds(void);
+    /* 15/12: también los trozos transparentes si g_d3SegCompileTr (Old;
+     * R + Derecha + tocar). Id aparte (+512) para no pisar al opaco. Si un
+     * trozo cambia en cada imagen (agua que se desplaza), su huella cambia y
+     * se dibuja como antes (descanso). */
+    extern int g_d3SegCompileTr;
+    const int d3SegMark = g_d3SegCompile && (!nonOpaque || g_d3SegCompileTr) && segmentId < 512;
+    if (d3SegMark) {
+        rendermode_force_next_3ds();
+        gDPNoOpTag(gTrackDL++, 0x3D5E0000u | (((u32)segmentId + (nonOpaque ? 512u : 0u)) & 0xFFFFu));
+    }
+#endif
     if (nonOpaque) {
         startPos = segment->numberofOpaqueBatches;
         endPos = segment->numberOfBatches;
@@ -4804,6 +4871,14 @@ void render_level_segment(s32 segmentId, s32 nonOpaque) {
             gSPPolygon(gTrackDL++, OS_K0_TO_PHYSICAL(triangles), numberTriangles, batchFlags);
         }
     }
+#ifdef __3DS__
+    if (d3SegMark) {
+        gDPNoOpTag(gTrackDL++, 0x3D5F0000u);
+        /* El frontend puede haber saltado el trozo: que el siguiente material
+         * se vuelva a poner entero. */
+        rendermode_force_next_3ds();
+    }
+#endif
 }
 
 /**
@@ -6366,7 +6441,18 @@ void generate_track(s32 modelId) {
     /* This is after every load-time pointer fixup, collision build, fixed heap
      * compaction, and vertex/batch finalization. The cache never observes a
      * half-generated model. */
+#if defined(__3DS__) && P3DS_LOGS
+    {   /* 19/12 medidor: cajas de choque de cámara de la pista */
+        extern unsigned long long svcGetSystemTick(void);
+        extern void p3ds_tirones_log(const char *fmt, ...);
+        unsigned long long t0 = svcGetSystemTick();
+        mdkr_track_occlusion_cache_build();
+        p3ds_tirones_log("      carga choques camara pista=%.0f ms",
+                         (double)(svcGetSystemTick() - t0) / 268111.856);
+    }
+#else
     mdkr_track_occlusion_cache_build();
+#endif
 #endif
     set_texture_colour_tag(COLOUR_TAG_MAGENTA);
 }

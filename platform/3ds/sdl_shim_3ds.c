@@ -261,6 +261,8 @@ void SDL_PauseAudioDevice(SDL_AudioDeviceID dev, int pause_on) {
     s_audioPaused = pause_on != 0;
 }
 
+/* 19/12 vigía: estado del candado del audio (1 = libre). */
+int p3ds_shim_audio_lock_state(void) { return (int)s_audioLock; }
 void SDL_LockAudioDevice(SDL_AudioDeviceID dev)   { (void)dev; LightLock_Lock(&s_audioLock); }
 void SDL_UnlockAudioDevice(SDL_AudioDeviceID dev) { (void)dev; LightLock_Unlock(&s_audioLock); }
 

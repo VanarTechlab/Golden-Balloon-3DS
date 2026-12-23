@@ -102,9 +102,15 @@ void mdkr_enh_draw_distance_begin_frame(void) {
      * dibujo usa esta escala; el paso fijo de la partida sigue pasando 1.0f. */
     {
         extern int g_d3DrawLevel;
-        static const float kObjScale[5] = {1.0f, 0.75f, 0.65f, 0.5f, 0.40f}; /* 08/12: Old 40 % */
-        if (g_d3DrawLevel > 0 && g_d3DrawLevel < 5) {
-            s_scale *= kObjScale[g_d3DrawLevel];
+        static const float kObjScale[5] = {1.0f, 0.75f, 0.65f, 0.52f, 0.40f}; /* 15/12: nivel 3 = 52 % (Old, elegido por Vanar) */
+        int lvl = g_d3DrawLevel;
+        {   /* 15/12: partida en red en la Old (2DS): objetos más cerca (40 %),
+             * para que la 2DS aguante todas las pistas. Solo dibujo. */
+            extern int g_p3dsIsNew3DS, g_p3dsNetMatch, g_p3dsNetLight;
+            if (!g_p3dsIsNew3DS && g_p3dsNetMatch && g_p3dsNetLight && lvl > 0 && lvl < 4) lvl = 4;
+        }
+        if (lvl > 0 && lvl < 5) {
+            s_scale *= kObjScale[lvl];
         }
     }
 #endif
